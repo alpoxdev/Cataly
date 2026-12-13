@@ -21,6 +21,8 @@
 - Hosted language servers exit with their OMP session instead of staying warm in a shared
   daemon. On Linux, a tool killed by the kernel for lack of memory no longer takes down the
   whole systemd service. The hub itself still restarts on failure.
+- If OMP exits while Cataly is still opening a conversation, Cataly reports the failed
+  start without waiting for the bridge. The conversation and queued messages are kept.
 - The Unix bridge finishes short writes in order and the hub answers heartbeats, so large
   commands and quiet turns no longer lose their connection for those reasons. Shutdown
   gives queued frames up to 500 ms to drain. Switching sessions invalidates pending
