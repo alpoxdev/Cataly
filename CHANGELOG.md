@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.2.19 (2026-12-13)
+
+### Windows Setup
+
+- Setup offers to install missing OMP and opens ChatGPT sign-in for chat. Choosing Codex
+  voice checks for a user-installed CLI and offers browser sign-in. If missing, follow
+  the official installation guide and check again, or skip voice changes.
+- Updating through Setup restarts a running hub on the new release. Review Discord, voice
+  and automatic joining after updating. New installations offer start at Windows sign-in
+  by default. The final screen reports the connection checks without making a test call.
+
 ### Fixes
 
 - Waking an existing conversation rechecks ownership once if OMP's first check times out.
