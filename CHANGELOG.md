@@ -31,6 +31,9 @@
   a configured default. The Models panel also waits for confirmation before changing a session.
 - Opening a store from the web branch restores missing delivery retry fields and restart
   follow-ups when the two branches used the same schema numbers for different changes.
+- Saved reset requests use the account names from `[ops.accounts]` and distinguish saved
+  resets from usable ones. Cataly waits for OMP's result instead of timing out after one
+  minute and does not treat a missing reply as proof that nothing was spent.
 - The Models panel and `cataly chat model` now wait up to 15 seconds for an active headless
   chat to become idle, including when an interrupt is still finishing after OMP reports idle.
 
