@@ -262,7 +262,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 async fn open(base: &Base, path: &str, key: Option<&str>) -> Result<http::WebSocket, String> {
     let io = http::connect(base.is_tls(), base.host(), base.port()).await?;
     let scheme = if base.is_tls() { "wss" } else { "ws" };
-    let url = format!("{scheme}://{}:{}{path}", base.host(), base.port());
+    let url = format!("{scheme}://{}{path}", base.authority());
     let mut request = url
         .into_client_request()
         .map_err(|e| format!("bad 한국AI통신 URL: {e}"))?;
@@ -549,16 +549,17 @@ mod tests {
 
         if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
             let port = listener.local_addr().unwrap().port();
-            drop(listener);
             let loopback_api = Base::parse(&format!("http://[::1]:{port}")).unwrap();
-            let Err(err) = media(&loopback_api, &format!(" WS://[::1]:{port}/stream ")).await
-            else {
-                panic!("unbound ephemeral port must fail at connect");
-            };
-            assert!(
-                err.starts_with("connect failed:"),
-                "expected bracketed IPv6 host check to pass and reach connect, got: {err}"
-            );
+            let server = tokio::spawn(async move {
+                let (conn, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(conn).await.unwrap()
+            });
+            let url = format!(" WS://[::1]:{port}/stream ");
+            let _stream = media(&loopback_api, &url).await.unwrap();
+            let _peer = tokio::time::timeout(HANDSHAKE, server)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 }
