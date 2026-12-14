@@ -462,21 +462,25 @@ fn set_value(
     (section, key, flag): (&str, &str, &str),
     v: &str,
 ) -> Result<String, Failure> {
-    if key == "log_level" && crate::log::Level::parse(v).is_none() {
-        return Err(Failure::Usage(format!(
-            "{flag}: expected error, warn, info or debug"
-        )));
+    let v = v.trim();
+    if key == "log_level" {
+        let Some(level) = crate::log::Level::parse(&v.to_ascii_lowercase()) else {
+            return Err(Failure::Usage(format!(
+                "{flag}: expected error, warn, info or debug"
+            )));
+        };
+        return Ok(set_key(text, section, key, level.as_str()));
     }
     if key == "token_file" && !Path::new(v).is_absolute() {
         return Err(Failure::Usage(format!("{flag}: expected an absolute path")));
     }
-    if let Some(why) = invalid(section, key, v.trim()) {
+    if let Some(why) = invalid(section, key, v) {
         return Err(Failure::Usage(format!("{flag}: {why}")));
     }
     match (section, key) {
-        ("cataly", "model") => file::set_lead_model(text, v.trim(), file::Thinking::Keep),
-        ("cataly", "cwd") => file::set_cataly_cwd(text, v.trim()),
-        _ => Ok(set_key(text, section, key, v.trim())),
+        ("cataly", "model") => file::set_lead_model(text, v, file::Thinking::Keep),
+        ("cataly", "cwd") => file::set_cataly_cwd(text, v),
+        _ => Ok(set_key(text, section, key, v)),
     }
     .map_err(|e| Failure::Refused(format!("{flag}: {e}")))
 }
@@ -484,7 +488,7 @@ fn set_value(
 /// `on` or `off` from a flag such as `--approvals`.
 pub(super) fn switch(p: &Parsed, flag: &str) -> Result<Option<bool>, Failure> {
     p.value(flag)
-        .map(|v| match v {
+        .map(|v| match v.trim().to_ascii_lowercase().as_str() {
             "on" => Ok(true),
             "off" => Ok(false),
             _ => Err(Failure::Usage(format!("{flag}: expected on or off"))),
@@ -542,6 +546,32 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
     run_setup(p, paths, as_json, Terminal::open(as_json).as_ref()).map(drop)
 }
 
+/// Parses and checks `--backup-repo`.
+fn backup_repo(p: &Parsed) -> Result<Option<&str>, Failure> {
+    p.value("--backup-repo")
+        .map(str::trim)
+        .map(|r| {
+            crate::jobs::owner::backup::valid_repo(r)
+                .then_some(r)
+                .ok_or_else(|| Failure::Usage("--backup-repo: expected owner/name".into()))
+        })
+        .transpose()
+}
+
+/// Refuses when `--expect` disagrees with the snapshot taken at the start of setup.
+fn check_expect(p: &Parsed, paths: &Paths, before: &Snapshot) -> Result<(), Failure> {
+    if let Some(expect) = p.value("--expect").map(str::trim)
+        && !expect.eq_ignore_ascii_case(&before.digest())
+    {
+        return Err(Failure::Refused(format!(
+            "{} changed since its preview (expected {expect}, found {}); your edit is kept, run setup again",
+            paths.config_file.display(),
+            before.digest()
+        )));
+    }
+    Ok(())
+}
+
 /// Returns false when the owner declined a pending change.
 pub(super) fn run_setup(
     p: &Parsed,
@@ -550,21 +580,9 @@ pub(super) fn run_setup(
     term: Option<&Terminal>,
 ) -> Result<bool, Failure> {
     let flags = discord::Flags::parse(p).map_err(Failure::Usage)?;
-    if p.value("--backup-repo")
-        .is_some_and(|r| !crate::jobs::owner::backup::valid_repo(r))
-    {
-        return Err(Failure::Usage("--backup-repo: expected owner/name".into()));
-    }
+    let _ = backup_repo(p)?;
     let (before, text) = load(paths)?;
-    if let Some(expect) = p.value("--expect")
-        && expect != before.digest()
-    {
-        return Err(Failure::Refused(format!(
-            "{} changed since its preview (expected {expect}, found {}); your edit is kept, run setup again",
-            paths.config_file.display(),
-            before.digest()
-        )));
-    }
+    check_expect(p, paths, &before)?;
     let current = config::parse(&text).map_err(|e| {
         Failure::Refused(format!(
             "{} is not a valid config ({}); fix it first, cataly config check shows why",
@@ -951,7 +969,7 @@ fn backup(
     items: &mut Vec<Item>,
 ) -> Result<(String, Option<super::home::Home>), Failure> {
     let flag = switch(p, "--backup")?;
-    let repo = p.value("--backup-repo");
+    let repo = backup_repo(p)?;
     let section = format!("jobs.{}", super::home::JOB);
     let job = planned.jobs.get(super::home::JOB);
     match (job, flag, repo) {
@@ -1434,5 +1452,61 @@ mod tests {
             "fake/primary"
         );
         assert_eq!(choose(&chosen, None).ok(), Some(chosen));
+    }
+
+    #[test]
+    fn cli_flags_and_values_trim_and_case_fold() {
+        let parse_setup = |args: &[&str]| {
+            let mut words = vec!["setup".to_string()];
+            words.extend(args.iter().map(|s| (*s).to_string()));
+            match crate::cli::args::parse(&words).unwrap() {
+                crate::cli::args::Invocation::Run(p) => p,
+                crate::cli::args::Invocation::Help(_) => panic!("expected Run"),
+            }
+        };
+
+        let log_cfg = set_value(NEW_FILE, ("hub", "log_level", "--log-level"), " WARN ")
+            .ok()
+            .unwrap();
+        assert_eq!(
+            config::parse(&log_cfg).unwrap().hub.log_level,
+            crate::log::Level::Warn
+        );
+
+        let tok_cfg = set_value(
+            NEW_FILE,
+            ("discord", "token_file", "--discord-token-file"),
+            " /tmp/cataly.token ",
+        )
+        .ok()
+        .unwrap();
+        assert!(tok_cfg.contains("\"/tmp/cataly.token\""), "{tok_cfg}");
+
+        assert_eq!(
+            switch(&parse_setup(&["--approvals", " ON "]), "--approvals").ok(),
+            Some(Some(true))
+        );
+        assert_eq!(
+            switch(&parse_setup(&["--approvals", " Off "]), "--approvals").ok(),
+            Some(Some(false))
+        );
+        assert_eq!(
+            backup_repo(&parse_setup(&["--backup-repo", " owner/repo "])).ok(),
+            Some(Some("owner/repo"))
+        );
+
+        let root = std::env::temp_dir().join(format!("cataly-setup-expect-{}", std::process::id()));
+        let paths = Paths {
+            config_file: root.join("config.toml"),
+            state_dir: root.clone(),
+            logs_dir: root.clone(),
+            files_dir: root.clone(),
+            backup_dir: root.clone(),
+            runtime_dir: root.clone(),
+            socket: root.join("hub.sock"),
+        };
+        let before = snapshot(&paths.config_file).unwrap();
+        let padded_upper = format!(" {} ", before.digest().to_ascii_uppercase());
+        assert!(check_expect(&parse_setup(&["--expect", &padded_upper]), &paths, &before).is_ok());
     }
 }
