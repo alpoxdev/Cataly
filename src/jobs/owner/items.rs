@@ -31,12 +31,13 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
     let text = String::from_utf8(done.stdout)
         .map_err(|_| "the command printed non-UTF-8 text".to_string())?;
     let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() > LINES_MAX {
+    let lines = clean.lines().filter(|l| !l.trim().is_empty());
+    let count = lines.clone().take(LINES_MAX + 1).count();
+    if count > LINES_MAX {
         return Err(format!("the command printed more than {LINES_MAX} lines"));
     }
-    let mut parsed = Vec::with_capacity(lines.len());
-    for (n, line) in lines.iter().enumerate() {
+    let mut parsed = Vec::with_capacity(count);
+    for (n, line) in lines.enumerate() {
         let Some((id, title)) = line
             .split_once('\t')
             .filter(|(id, _)| !id.trim().is_empty())
@@ -46,26 +47,27 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
                 n + 1
             ));
         };
-        parsed.push((id.trim().to_string(), title.trim().to_string()));
+        parsed.push((id.trim(), title.trim()));
     }
     let now = t.now.to_string();
+    let mut grew = false;
     for (id, title) in parsed {
-        let already_seen = t.memory.get(&id, "seen").is_some();
-        t.memory.transition(&id, "seen", &now);
-        if already_seen {
-            continue;
-        }
-        if !t.first {
-            let name = t.job.name.clone();
+        let already_seen = t.memory.get(id, "seen").is_some();
+        t.memory.transition(id, "seen", &now);
+        grew |= !already_seen;
+        if !already_seen && !t.first {
             t.emit(
-                Emit::new(EventKind::ItemNew, Severity::Attention, true, &id)
-                    .with("job", name)
-                    .with("id", &id)
-                    .with("title", one_line(&title, TITLE_MAX)),
+                Emit::new(EventKind::ItemNew, Severity::Attention, true, id)
+                    .with("job", &t.job.name)
+                    .with("id", id)
+                    .with("title", one_line(title, TITLE_MAX)),
             );
         }
     }
-    evict_seen(&mut t.memory, SEEN_MAX);
+    // Refreshing timestamps alone cannot exceed the cap. Avoid copying all 5,000 rows.
+    if grew {
+        evict_seen(&mut t.memory, SEEN_MAX);
+    }
     Ok(())
 }
 
@@ -93,7 +95,7 @@ mod tests {
         let mut argv = fixture_shell(
             r#"exec cat "$0""#,
             &format!(
-                "[Console]::Write([IO.File]::ReadAllText('{}'))",
+                "$bytes = [IO.File]::ReadAllBytes('{}'); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
                 raw.replace('\'', "''")
             ),
         );
