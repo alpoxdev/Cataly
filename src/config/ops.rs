@@ -2,7 +2,7 @@
 //! one Discord message kept up to date; alerts are separate posts for what is worth a ping.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::{ConfigError, Destination, Section};
@@ -137,7 +137,7 @@ pub(super) fn parse(
             let fits = !name.is_empty()
                 && name.chars().count() <= ACCOUNT_NAME_MAX
                 && !name.chars().any(crate::jobs::event::blanked);
-            if key.is_empty() || key.chars().any(crate::jobs::event::blanked) {
+            if key.is_empty() || account.chars().any(crate::jobs::event::blanked) {
                 errors.push(a.error(
                     account,
                     "needs a single-line email or account ID as its key",
@@ -159,27 +159,29 @@ pub(super) fn parse(
 
 /// An image path setting: absolute, or from the hub's home folder as `~/…`.
 fn image_path(errors: &mut Vec<ConfigError>, o: &mut Section<'_>, key: &str) -> Option<PathBuf> {
-    let text = o.string(errors, key)?.trim();
-    if text.chars().any(char::is_control)
-        || text.ends_with(['/', '\\'])
-        || Path::new(text)
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    let raw = o.string(errors, key)?;
+    let text = raw.trim();
+    let home = text.strip_prefix("~/");
+    let path = Path::new(home.unwrap_or(text));
+    // A root or drive prefix in the suffix would replace HOME when joined.
+    let valid_root = if home.is_some() {
+        !path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_)))
+    } else {
+        path.is_absolute()
+    };
+    // Path components alone discard a trailing separator or `/.`.
+    if valid_root
+        && !raw.chars().any(char::is_control)
+        && !matches!(text.rsplit(std::path::is_separator).next(), Some("" | "."))
+        && path.file_name().is_some()
+        && !path.components().any(|c| c == Component::ParentDir)
     {
-        errors.push(o.error(
-            key,
-            "must be a single-line absolute path or ~/ path without '..'",
-        ));
-        return None;
+        return Some(text.into());
     }
-    let rest_valid = text
-        .strip_prefix("~/")
-        .is_some_and(|rest| !rest.is_empty() && Path::new(rest).file_name().is_some());
-    let abs_valid = Path::new(text).is_absolute() && Path::new(text).file_name().is_some();
-    if abs_valid || rest_valid {
-        return Some(PathBuf::from(text));
-    }
-    errors.push(o.error(key, "must be an absolute path or start with ~/"));
+    errors.push(o.error(
+        key,
+        "must be a single-line absolute path or ~/ path to a file without '..'",
+    ));
     None
 }
 
