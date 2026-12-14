@@ -83,7 +83,11 @@ async fn head(conn: &mut TcpStream) -> Option<String> {
             return None;
         }
         buf.extend_from_slice(chunk.get(..n)?);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if end + 4 > HEAD_MAX {
+                return None;
+            }
+            buf.truncate(end);
             return String::from_utf8(buf).ok();
         }
         if buf.len() > HEAD_MAX {
@@ -108,13 +112,17 @@ async fn serve(mut conn: TcpStream, token: &str, claimed: &AtomicBool) -> Option
     let request = lines.next()?;
     let mut parts = request.split(' ');
     let (method, path) = (parts.next()?, parts.next()?);
-    let header = |name: &str| {
-        head.split("\r\n").skip(1).find_map(|l| {
+    let headers = |name: &'static str| {
+        lines.clone().filter_map(move |l| {
             let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| v.trim().to_string())
+            k.eq_ignore_ascii_case(name)
+                .then(|| v.trim_matches([' ', '\t']))
         })
+    };
+    let header = |name| {
+        let mut values = headers(name);
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
     };
     if method == "GET" && path == "/health" {
         reply(&mut conn, "200 OK", "ok").await;
@@ -125,14 +133,17 @@ async fn serve(mut conn: TcpStream, token: &str, claimed: &AtomicBool) -> Option
         reply(&mut conn, "404 Not Found", "").await;
         return None;
     }
-    let conn_upgrade = header("connection").is_some_and(|c| {
+    let conn_upgrade = headers("connection").any(|c| {
         c.split(',')
             .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
     });
-    let version_ok = header("sec-websocket-version").is_some_and(|v| v == "13");
+    let version_ok = parts.next() == Some("HTTP/1.1")
+        && parts.next().is_none()
+        && header("host").is_some_and(|h| !h.is_empty())
+        && header("sec-websocket-version") == Some("13");
     let Some(key) = header("sec-websocket-key")
-        .filter(|k| !k.is_empty())
         .filter(|_| conn_upgrade && version_ok)
+        .filter(|k| crate::sys::base64::decode(k).is_some_and(|nonce| nonce.len() == 16))
     else {
         reply(&mut conn, "400 Bad Request", "").await;
         return None;
@@ -203,9 +214,7 @@ mod tests {
             async move {
                 let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 c.write_all(raw).await.unwrap();
-                let mut out = String::new();
-                c.read_to_string(&mut out).await.unwrap();
-                out
+                timeout(HEAD_WAIT, head(&mut c)).await.unwrap().unwrap()
             }
         };
 
@@ -214,6 +223,12 @@ mod tests {
         )
         .await;
         assert!(missing_key.starts_with("HTTP/1.1 400"), "{missing_key}");
+
+        let short_key = send_raw(
+            b"GET /stream/tok HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: Zm9v\r\n\r\n",
+        )
+        .await;
+        assert!(short_key.starts_with("HTTP/1.1 400"), "{short_key}");
 
         let bad_conn = send_raw(
             b"GET /stream/tok HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: close\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
