@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `answer` rejects a malformed `room` before posting. If the messenger refuses a valid
+  destination or closes it during the call, the result says why and which parts moved
+  to the request's room.
 - The Discord Models menu adds suggestions and thinking levels from the selected
   headless OMP session. Settings also accept `persistent` for OMP versions that support it.
 - Status reports the digest of the settings actually applied, even if the file has
