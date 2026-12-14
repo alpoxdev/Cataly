@@ -314,6 +314,18 @@ fn ci_workflow_gates_dev_and_main_without_cancelling_pushes_and_rolls_up_all_job
         listed_needs, expected_needs,
         "`ci-required.needs` must list every other job in ci.yml so no check escapes branch protection"
     );
+    assert!(
+        text.contains("python3 -m unittest -v scripts/test_ci_classify_changes.py"),
+        "ci.yml targets job must run classifier unit tests"
+    );
+    assert!(
+        text.contains("python3 scripts/ci-classify-changes.py"),
+        "ci.yml targets job must invoke scripts/ci-classify-changes.py"
+    );
+    assert!(
+        text.contains("python3 scripts/ci-classify-changes.py --verify-needs"),
+        "ci.yml ci-required job must verify needs via scripts/ci-classify-changes.py --verify-needs"
+    );
 }
 
 #[test]
