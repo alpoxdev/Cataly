@@ -565,8 +565,10 @@ impl Decisions {
                 continue;
             }
             if d.doubt || d.posted.is_none() || d.stale {
-                let last_touch = doc.at_ms.max(d.asked_ms).max(d.tried_ms);
-                if now.saturating_sub(last_touch) > RETRY_MS {
+                // Every failed create rewrites the record and tried_ms. Only a change to
+                // what Discord should show starts a new grace period.
+                let changed = d.replied_ms.unwrap_or(d.asked_ms);
+                if now.saturating_sub(changed) > RETRY_MS {
                     let state = if d.doubt {
                         "post in doubt"
                     } else if d.posted.is_none() {
@@ -1409,8 +1411,9 @@ mod tests {
             .unwrap();
         assert!(unposted.contains("db-choice: not posted"), "{unposted}");
 
-        // Overdue post in doubt.
+        // Retrying an overdue post must not restart the grace period.
         d.doubt = true;
+        d.tried_ms = base_now + 119_000;
         put(&d.key, serde_json::to_string(&d).unwrap()).await;
         let doubt = Decisions::health_warning(&store, base_now + 120_000)
             .await
