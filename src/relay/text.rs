@@ -680,7 +680,8 @@ fn render(rows: &[Vec<String>], aligns: &[Align]) -> Option<String> {
 /// an ambiguous row or a row over 80 columns is left as it is; a message with an unbalanced fence,
 /// or one over 64 KiB after rendering, is left whole. Applying it to its own output changes nothing.
 pub(crate) fn render_tables(text: &str) -> String {
-    if !text.contains('|') {
+    // Reject an unclosed block before trying overlapping table candidates.
+    if !text.contains('|') || (text.contains("```") && scan(text).open) {
         return text.to_string();
     }
     let lines: Vec<&str> = text.split('\n').collect();
@@ -711,7 +712,7 @@ pub(crate) fn render_tables(text: &str) -> String {
             return text.to_string();
         }
     }
-    if in_block { text.to_string() } else { out }
+    out
 }
 
 /// A table starting at line `i`: its rendering and how many lines it spans.

@@ -518,7 +518,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
     async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
         let (posting, restart_sources) = self.core.posting(restart_results).await?;
-        for h in posting.iter().filter(|h| h.answer == "posting") {
+        for h in &posting {
             if !self.post_parts(h, &h.message, true, &mut None).await? {
                 break;
             }
