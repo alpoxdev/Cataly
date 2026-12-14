@@ -808,7 +808,7 @@ mod tests {
         let dec = warned.iter().find(|c| c.name == "decisions").unwrap();
         assert_eq!(dec.level, "warn");
         assert!(dec.detail.contains("stuck-item"), "{}", dec.detail);
-        assert!(live_tick(&ctx, "h").await.is_empty());
+        assert_eq!(live_tick(&ctx, "h").await, Vec::<String>::new());
         assert_eq!(live_tick(&ctx, "h").await, ["health.problem"]);
 
         ctx.store
