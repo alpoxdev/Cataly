@@ -5,6 +5,86 @@ use super::*;
 use serde_json::json;
 use std::io::Write as _;
 
+#[test]
+fn reply_destination_matches_the_rule_table_for_four_entries() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Owner,
+        OtherRoom,
+        WorkThread,
+        LeadSteer,
+        Background,
+        Final,
+        RunEnd,
+        Restart,
+    }
+    use Step::{Background, Final, LeadSteer, OtherRoom, Owner, Restart, RunEnd, WorkThread};
+    let kinds = [
+        Owner, OtherRoom, WorkThread, LeadSteer, Background, Final, RunEnd, Restart,
+    ];
+    for sequence in kinds.into_iter().flat_map(|a| {
+        kinds.into_iter().flat_map(move |b| {
+            kinds
+                .into_iter()
+                .flat_map(move |c| kinds.into_iter().map(move |d| [a, b, c, d]))
+        })
+    }) {
+        // Reference: advance through the run, replacing the active request for a tagged
+        // hand-off, and clearing it once a final answer answers it (a late steer after that
+        // answer starts the work session's own words) or OMP or the host records that the run
+        // is over.
+        let mut expected = None;
+        let mut bounds = AnswerBounds::default();
+        let mut entries = Vec::new();
+        for (i, step) in sequence.into_iter().enumerate() {
+            let id = i.to_string();
+            let line = match step {
+                Owner | OtherRoom | WorkThread => {
+                    let (tag, text) = if matches!(step, Owner) {
+                        ("[d category/1]", "Which result?")
+                    } else if matches!(step, OtherRoom) {
+                        ("[d other/3]", "Which result?")
+                    } else {
+                        ("[d work/2]", "In the work thread")
+                    };
+                    expected = Some(tag);
+                    json!({"type":"message","id":id,"message":{"role":"user",
+                        "content":format!("{tag}{REQUEST_FROM_OWNER}, room r\n> {text}")}})
+                }
+                LeadSteer => json!({"type":"message","id":id,"message":{
+                    "role":"user","content":"[cataly:9] from cataly\nAdd one detail"}}),
+                Background => json!({"type":"custom_message","id":id,
+                    "customType":"async-result","content":"A job finished."}),
+                Final => {
+                    expected = None;
+                    json!({"type":"message","id":id,"message":{"role":"assistant",
+                        "content":[{"type":"text","text":"An answer"}],"stopReason":"stop"}})
+                }
+                RunEnd => {
+                    expected = None;
+                    bounds
+                        .ends
+                        .insert(id.clone(), TurnBoundary::EndedWithoutAnswer);
+                    json!({"type":"message","id":id,"message":{
+                        "role":"assistant","content":[],"stopReason":"aborted"}})
+                }
+                Restart => {
+                    expected = None;
+                    bounds.starts.push(id.clone());
+                    json!({"type":"message","id":id,"message":{
+                        "role":"assistant","content":[],"stopReason":"toolUse"}})
+                }
+            };
+            entries.extend(said(&line, 0));
+        }
+        assert_eq!(
+            latest_reply_request(&entries, "[d ", &bounds),
+            expected,
+            "{sequence:?}"
+        );
+    }
+}
+
 /// A number sequence that is the same on every run.
 struct Dice(u64);
 
@@ -466,8 +546,24 @@ fn a_read_with_places_kept_finds_what_a_fresh_read_finds() {
             let settled = dice.roll(3) == 0;
             took_kept += usize::from(kept.spoken.as_ref().is_some_and(|s| !s.lines.is_empty()));
             fresh.spoken = None;
-            let with_kept = replies(&path, &tags, "[d ", settled, &mut kept).unwrap();
-            let without = replies(&path, &tags, "[d ", settled, &mut fresh).unwrap();
+            let with_kept = replies(
+                &path,
+                &tags,
+                "[d ",
+                settled,
+                &mut kept,
+                &AnswerBounds::default(),
+            )
+            .unwrap();
+            let without = replies(
+                &path,
+                &tags,
+                "[d ",
+                settled,
+                &mut fresh,
+                &AnswerBounds::default(),
+            )
+            .unwrap();
             assert_eq!(with_kept, without, "seed {seed} step {step} tags {tags:?}");
             assert_eq!(kept.tags, fresh.tags, "seed {seed} step {step}");
         }
@@ -489,7 +585,15 @@ fn a_stretch_read_once_is_not_gone_through_again() {
     let tags = ["[d a]".to_string()];
     let mut offsets = ReplyOffsets::default();
     assert_eq!(
-        replies(&path, &tags, "[d ", false, &mut offsets).unwrap(),
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            false,
+            &mut offsets,
+            &AnswerBounds::default()
+        )
+        .unwrap(),
         vec![Reply::Pending]
     );
     let kept = offsets.spoken.as_ref().unwrap();
@@ -515,7 +619,15 @@ fn a_stretch_read_once_is_not_gone_through_again() {
     fs::write(&path, format!("{header}{request}{planted}{step}")).unwrap();
     append(&path, &(assistant_line("the answer", "stop", false) + "\n"));
     assert_eq!(
-        replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            true,
+            &mut offsets,
+            &AnswerBounds::default()
+        )
+        .unwrap(),
         vec![Reply::Answer {
             text: "the answer".into(),
             more: Vec::new(),
@@ -523,7 +635,15 @@ fn a_stretch_read_once_is_not_gone_through_again() {
         }]
     );
     // A read with nothing kept goes through everything, and so through the planted line.
-    let fresh = replies(&path, &tags, "[d ", true, &mut ReplyOffsets::default()).unwrap();
+    let fresh = replies(
+        &path,
+        &tags,
+        "[d ",
+        true,
+        &mut ReplyOffsets::default(),
+        &AnswerBounds::default(),
+    )
+    .unwrap();
     assert!(
         matches!(fresh.as_slice(), [Reply::Answer { text, .. }] if text == "planted"),
         "{fresh:?}"
@@ -543,7 +663,15 @@ fn a_kept_line_that_moved_is_not_trusted() {
     fs::write(&path, format!("{{\"type\":\"session\"}}\n{request}{step}")).unwrap();
     let mut offsets = ReplyOffsets::default();
     assert_eq!(
-        replies(&path, &tags, "[d ", false, &mut offsets).unwrap(),
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            false,
+            &mut offsets,
+            &AnswerBounds::default()
+        )
+        .unwrap(),
         vec![Reply::Pending]
     );
     assert_eq!(offsets.spoken.as_ref().map(|s| s.lines.len()), Some(2));
@@ -560,10 +688,26 @@ fn a_kept_line_that_moved_is_not_trusted() {
         tags: offsets.tags.clone(),
         spoken: None,
     };
-    let with_kept = replies(&path, &tags, "[d ", true, &mut offsets).unwrap();
+    let with_kept = replies(
+        &path,
+        &tags,
+        "[d ",
+        true,
+        &mut offsets,
+        &AnswerBounds::default(),
+    )
+    .unwrap();
     assert_eq!(
         with_kept,
-        replies(&path, &tags, "[d ", true, &mut nothing_kept).unwrap()
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            true,
+            &mut nothing_kept,
+            &AnswerBounds::default()
+        )
+        .unwrap()
     );
     assert_eq!(
         with_kept,
@@ -589,7 +733,15 @@ fn a_kept_line_that_stopped_speaking_is_not_trusted() {
     fs::write(&path, format!("{header}{request}{result}{step}")).unwrap();
     let mut offsets = ReplyOffsets::default();
     assert_eq!(
-        replies(&path, &tags, "[d ", false, &mut offsets).unwrap(),
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            false,
+            &mut offsets,
+            &AnswerBounds::default()
+        )
+        .unwrap(),
         vec![Reply::Pending]
     );
     // A line of `len` bytes holding `entry`, padded with blanks before its newline.
@@ -607,10 +759,26 @@ fn a_kept_line_that_stopped_speaking_is_not_trusted() {
         tags: offsets.tags.clone(),
         spoken: None,
     };
-    let with_kept = replies(&path, &tags, "[d ", true, &mut offsets).unwrap();
+    let with_kept = replies(
+        &path,
+        &tags,
+        "[d ",
+        true,
+        &mut offsets,
+        &AnswerBounds::default(),
+    )
+    .unwrap();
     assert_eq!(
         with_kept,
-        replies(&path, &tags, "[d ", true, &mut nothing_kept).unwrap()
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            true,
+            &mut nothing_kept,
+            &AnswerBounds::default()
+        )
+        .unwrap()
     );
     assert!(
         matches!(with_kept.as_slice(), [Reply::Answer { text, .. }] if text == "planted"),

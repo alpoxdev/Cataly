@@ -716,6 +716,7 @@ pub(crate) struct Settings {
     deadline: Option<tokio::time::Instant>,
     cancel: Option<watch::Receiver<bool>>,
     ownership: Option<super::lead::ownership::Ownership>,
+    /// The session store shared by model recovery and journal boundary tracking.
     model_store: Option<Store>,
     workflow_store: Option<Store>,
     workflow_package: Option<PathBuf>,
@@ -2016,6 +2017,120 @@ impl Inner {
             })
     }
 
+    /// Register an ambiguous journal boundary before announcing the end to subscribers.
+    /// OMP sends no persisted entry ID in its RPC events, so identify the assistant using
+    /// the message identity in both the event and the file, not the file's tail at read time.
+    fn note_turn_end(&self, frame: &Value, continuing: bool) {
+        let Some(store) = &self.settings.model_store else {
+            return;
+        };
+        let file = self.lock().bound.as_ref().map(|(_, path)| path.clone());
+        let Some(file) = file.filter(|file| crate::worker::split_remote(Path::new(file)).is_none())
+        else {
+            return;
+        };
+        let Some(last) = frame
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            })
+        else {
+            return;
+        };
+        let Some(message) = super::AssistantMessage::of(last) else {
+            return;
+        };
+        if continuing && !matches!(message.stop.as_str(), "error" | "aborted") {
+            return;
+        }
+        // A final answer already marks its own boundary in the journal. Only an
+        // ambiguous end needs a journal scan and a durable outcome.
+        if message.stop == "stop" && crate::omp::transcript::has_final_text(last) {
+            return;
+        }
+        let pending = store.recording_turn(&file);
+        let store = store.clone();
+        tokio::spawn(async move {
+            Self::record_turn_end(&store, file, message, continuing).await;
+            drop(pending);
+        });
+    }
+
+    async fn record_turn_end(
+        store: &Store,
+        file: String,
+        message: super::AssistantMessage,
+        continuing: bool,
+    ) {
+        use crate::store::lead::TurnBoundary;
+        let path = PathBuf::from(&file);
+        let boundary = tokio::task::spawn_blocking(move || {
+            crate::omp::transcript::ended_message(&path, &message)
+        })
+        .await;
+        match boundary {
+            Ok(Ok(Some((entry, unanswered)))) => {
+                let outcome = if continuing {
+                    TurnBoundary::Continued
+                } else if unanswered {
+                    TurnBoundary::EndedWithoutAnswer
+                } else {
+                    TurnBoundary::Answered
+                };
+                if let Err(why) = store
+                    .lead(crate::store::lead::LeadWrite::TurnEnd {
+                        file,
+                        entry,
+                        outcome,
+                    })
+                    .await
+                {
+                    log::warn("turn end not recorded", &[("error", &why)]);
+                }
+            }
+            Ok(Ok(None)) => log::warn("no journal entry for the OMP turn end", &[("file", &file)]),
+            Ok(Err(why)) => log::warn("turn end not read", &[("file", &file), ("error", &why)]),
+            Err(why) => log::warn(
+                "turn end read task failed",
+                &[("file", &file), ("error", &why)],
+            ),
+        }
+    }
+
+    fn on_agent_end(self: &Arc<Self>, frame: &Value) {
+        let awaiting = frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
+        let will_continue = frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
+        // The lead's first background result can still answer the request. A work
+        // session posts background results in its own thread.
+        self.note_turn_end(
+            frame,
+            will_continue && (!awaiting || self.role == Role::Lead),
+        );
+        let mut st = self.lock();
+        st.fresh = false;
+        st.awaiting = awaiting;
+        st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
+        self.emit(
+            &mut st,
+            SessionEvent::TurnEnded {
+                will_continue,
+                awaiting,
+                at_ms: now_ms(),
+            },
+        );
+        self.publish(&mut st);
+        let waiting = st.background_pending();
+        drop(st);
+        self.queue_readback();
+        if waiting {
+            self.watch_settle();
+        }
+    }
+
     async fn on_frame(self: &Arc<Self>, frame: &Value) {
         let kind = frame
             .get("type")
@@ -2040,30 +2155,7 @@ impl Inner {
                 // follow-ups, steering and the busy guards.
                 self.queue_readback();
             }
-            "agent_end" => {
-                let awaiting = frame.get("awaitingAsyncWork") == Some(&Value::Bool(true));
-                let will_continue =
-                    frame.get("isTerminal") == Some(&Value::Bool(false)) || awaiting;
-                let mut st = self.lock();
-                st.fresh = false;
-                st.awaiting = awaiting;
-                st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
-                self.emit(
-                    &mut st,
-                    SessionEvent::TurnEnded {
-                        will_continue,
-                        awaiting,
-                        at_ms: now_ms(),
-                    },
-                );
-                self.publish(&mut st);
-                let waiting = st.background_pending();
-                drop(st);
-                self.queue_readback();
-                if waiting {
-                    self.watch_settle();
-                }
-            }
+            "agent_end" => self.on_agent_end(frame),
             "message_end" => self.on_message(frame),
             "available_commands_update" if self.settings.workflow_store.is_some() => {
                 self.lock().workflows = advertised_workflows(frame, &self.settings.workflow_flags);
@@ -2157,6 +2249,7 @@ impl Inner {
                 role: role.to_string(),
                 text,
                 truncated,
+                assistant: super::AssistantMessage::of(message),
             },
         );
         self.publish(&mut st);

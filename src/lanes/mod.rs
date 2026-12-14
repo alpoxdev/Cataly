@@ -12,6 +12,7 @@ pub(crate) mod attach;
 pub(crate) mod board;
 pub(crate) mod checks;
 mod cleanup;
+mod desk;
 pub(crate) mod docs;
 pub(crate) mod evidence;
 mod git;
@@ -52,6 +53,7 @@ use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::Omp;
 use crate::params as p;
+use crate::relay::discord::Snowflake;
 use crate::store::lanes::{JournalRow, LaneDone, LaneRow, LaneWrite, Revision};
 use crate::store::lead::OwnerAdmission;
 use crate::store::{Store, StoreError};
@@ -159,6 +161,9 @@ pub(crate) trait Threads: Send + Sync {
         title: &'a str,
         alone: bool,
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>>;
+    /// The Discord category of the channel a thread sits in (of the channel itself when `room` is
+    /// no thread), for `[cataly.categories]`. `None` when it is in none, or it was never read.
+    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Option<Snowflake>>;
 }
 
 pub(crate) struct NewThread {
@@ -258,6 +263,8 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) nudge: Notify,
     /// Wakes the Discord relay when a lane's dialog opens or closes, for its eval approval cards.
     pub(crate) approvals: Notify,
+    /// Wakes the Discord relay after turn readback to check outstanding hand-offs.
+    pub(crate) answered: Notify,
     /// Spawn to kickoff confirmed (plan milestone 3a measure).
     pub(crate) start_latency: Latency,
     /// The lanes live once start-up recovery finished, by name (DESIGN decision 9); unset before.
@@ -298,6 +305,7 @@ impl<R: Runtime> Lanes<R> {
             posts: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
             approvals: Notify::new(),
+            answered: Notify::new(),
             start_latency: Latency::default(),
             resumed: OnceLock::new(),
             starts: starts::Starts::default(),
@@ -2370,6 +2378,34 @@ impl<R: Runtime> Lanes<R> {
         Ok(Value::Array(out))
     }
 
+    /// Whether Cataly takes the owner's messages in a work thread in the Discord room `room`
+    /// (`[cataly] work_threads = "cataly"`): as `[cataly.categories.<id>]` sets it for the
+    /// category of the room's channel (a forum post's: the forum's), else as `[cataly]` does.
+    /// The category is read only while a category sets `work_threads`; `None` (no Discord room)
+    /// follows `[cataly]`.
+    pub(crate) async fn cataly_takes(&self, room: Option<&str>) -> bool {
+        if let Some(room) = room
+            && self.cfg().lane_threads_by_category()
+        {
+            let category = self.env.threads.category(room).await;
+            return self.cfg().lead_takes_lane_threads(category);
+        }
+        self.cfg().lead_takes_lane_threads(None)
+    }
+
+    /// A missing thread follows the global rule. A failed read must not advance the
+    /// event cursor past a lane alert whose destination is still unknown.
+    pub(crate) async fn cataly_takes_lane(&self, key: &str) -> Result<bool, String> {
+        let cfg = self.cfg();
+        if !cfg.lane_threads_by_category() {
+            return Ok(cfg.lead_takes_lane_threads(None));
+        }
+        let thread = self.row(key).await?.and_then(|row| row.thread);
+        Ok(self
+            .cataly_takes(thread.as_deref().and_then(|t| t.strip_prefix("discord:")))
+            .await)
+    }
+
     /// Owner messages in a thread go to the one open lane that names it (DISC-IN req. 41-42).
     /// `None`: no lane owns it; `Some(Err)`: held (two lanes claim it).
     pub(crate) async fn route(&self, relay: &str, room: &str) -> Option<Result<String, String>> {
@@ -2988,6 +3024,51 @@ mod tests {
         );
     }
 
+    /// The relay can finish posting before the work session's turn-end task gets to its words.
+    #[tokio::test]
+    async fn only_a_matching_external_handoff_owns_the_turn_even_after_posting() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("desk-words");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let path = dir.join("desk.jsonl");
+        rec.session_file = Some(path.display().to_string());
+        rec.thread = Some("discord:own".into());
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        for (room, target, answer, expected) in [
+            ("room", "registration", "waiting", true),
+            ("room", "registration", "posting", true),
+            ("room", "registration", "posted", true),
+            ("room", "registration", "abandoned", true),
+            ("room", "other", "posted", false),
+            ("own", "registration", "waiting", false),
+            ("missing", "", "", false),
+        ] {
+            if !target.is_empty() {
+                db.execute(
+                    "INSERT OR REPLACE INTO handoffs (relay, room, message, seq, target, request_id,
+                     digest, state, answer, created_ms, updated_ms)
+                     VALUES ('discord', ?1, '1', 1, ?2, 'id', 'digest', 'delivered', ?3, 1, 1)",
+                    [room, target, answer],
+                )
+                .unwrap();
+            }
+            let request = json!({"type":"message","message":{"role":"user",
+                "content":format!("[discord {room}/1] request from the owner, room {room}")}});
+            let final_word = json!({"type":"message","message":{"role":"assistant",
+                "timestamp":42, "stopReason":"stop", "content":[{"type":"text","text":"Answer"}]}});
+            std::fs::write(&path, format!("{request}\n{final_word}\n")).unwrap();
+            let assistant = crate::host::AssistantMessage {
+                timestamp: 42,
+                response: None,
+                stop: "stop".into(),
+            };
+            assert_eq!(
+                lanes.relay_answers(&rec, 1, Some(assistant)).await,
+                expected,
+                "{room}, {target}, {answer}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn thread_owner_matches_only_open_lanes_and_orders_conflicts() {
         let (store, _writer, dir) = crate::store::tests::open_temp("thread-owner");
@@ -3337,6 +3418,10 @@ mod tests {
                 add_owner: None,
             });
             Box::pin(std::future::ready(answer))
+        }
+
+        fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Snowflake>> {
+            panic!("thread creation reads no category")
         }
     }
 

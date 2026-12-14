@@ -12,6 +12,8 @@
 // The relay sessions use the POSIX fake OMP engine.
 #![cfg(unix)]
 
+#[path = "discord_relay/category_answer_restart.rs"]
+mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
 mod decisions;
 #[path = "discord_relay/migration.rs"]
@@ -1451,9 +1453,7 @@ fn a_lane_hand_off_is_left_to_the_lane_while_the_lead_works() {
     });
     assert_eq!(answer_state(&hub, &lane.to_string()), "waiting");
     assert_eq!(answer_state(&hub, long), "waiting");
-    // The lead's turn ends, so the hub stops promptly. The lane's input queued in the shared fake
-    // is dropped first: the lead's process would run it in its own transcript.
-    hub.fixture("omp", "queued", None);
+    // Only the lead drains its follow-ups when this turn ends.
     hub.fixture("omp", "release", Some(""));
     hub.until(WAIT, || {
         (answer_state(&hub, long) == "posted").then_some(())
@@ -1556,7 +1556,8 @@ fn a_lane_thread_goes_on_after_a_hand_off_in_doubt() {
 fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     let fake = FakeDiscord::start();
     let source = "800000000000000195";
-    let (mut hub, file, asked) = lane_thread_to_lead(&fake, source);
+    let (mut hub, file, asked) =
+        lane_thread_to_lead(&fake, source, "lane_threads = \"lead\"\n", "", None);
     let in_lane = |text: &str| {
         std::fs::read_to_string(&file)
             .unwrap_or_default()
@@ -1629,17 +1630,25 @@ fn with_lane_threads_to_the_lead_the_lead_takes_a_lane_thread() {
     assert!(hub.stop().success());
 }
 
-/// A started hub with `[lead] lane_threads = "lead"` and lane `w-3` open on the thread started
-/// from `source` in `CH`: the hub, the lane's session file, and an ID for the thread's first owner
-/// message (a thread that appears while the hub runs is read from the hub's start on, so its
-/// messages are made now).
-fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u64) {
+/// A started hub with `lead` added to `[lead]` (such as `lane_threads = "lead"`), `more` at the
+/// end of its config, `CH` in the Discord category `category`, and lane `w-3` open on the thread
+/// started from `source` in `CH`: the hub, the lane's session file, and an ID for the thread's
+/// first owner message (a thread that appears while the hub runs is read from the hub's start on,
+/// so its messages are made now).
+fn lane_thread_to_lead(
+    fake: &FakeDiscord,
+    source: &str,
+    lead: &str,
+    more: &str,
+    category: Option<&str>,
+) -> (TestHub, String, u64) {
     let mut hub = relay_hub(fake, &["ask"], "");
+    fake.channel(CH, 0, category);
     let work = hub.root.join("work");
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
-        "{}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-        config.replace("[lead]\n", "[lead]\nlane_threads = \"lead\"\n"),
+        "{}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{more}",
+        config.replace("[lead]\n", &format!("[lead]\n{lead}")),
         work.display()
     ));
     hub.fixture(
@@ -1676,6 +1685,419 @@ fn lane_thread_to_lead(fake: &FakeDiscord, source: &str) -> (TestHub, String, u6
             .then_some(())
     });
     (hub, file, now_id())
+}
+
+/// A `[lead.categories.<id>] work_threads` decides who takes the owner's messages in the work
+/// threads whose channel is in that Discord category; a channel in another category follows
+/// `[lead] lane_threads`.
+#[test]
+fn a_category_decides_who_takes_its_work_threads() {
+    const CATEGORY: &str = "600000000000000900";
+    for (everywhere, in_category, there, cataly_takes) in [
+        ("cataly", "work", true, false),
+        ("work", "cataly", true, true),
+        ("cataly", "work", false, true),
+        ("work", "cataly", false, false),
+    ] {
+        let fake = FakeDiscord::start();
+        let source = "800000000000000196";
+        let category = if there {
+            CATEGORY
+        } else {
+            "600000000000000901"
+        };
+        let (mut hub, file, asked) = lane_thread_to_lead(
+            &fake,
+            source,
+            &format!("lane_threads = \"{everywhere}\"\n"),
+            &format!("[lead.categories.{CATEGORY}]\nwork_threads = \"{in_category}\"\n"),
+            Some(category),
+        );
+        let case = format!("{everywhere}, {in_category} in the category, in it: {there}");
+        let text = "how far is the work?";
+        fake.say(FakeDiscord::message(source, asked, OWNER, text));
+        let in_lane = || {
+            std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .contains(text)
+        };
+        if cataly_takes {
+            let request = hub.until(WAIT, || {
+                requests(&hub).into_iter().find(|r| r.contains(text))
+            });
+            assert!(
+                request.contains("[work session] This room is the thread of work session w-3"),
+                "{case}: {request}"
+            );
+            assert!(!in_lane(), "{case}: the lane does not get it");
+        } else {
+            hub.until(WAIT, || in_lane().then_some(()));
+            assert!(
+                !requests(&hub).iter().any(|r| r.contains(text)),
+                "{case}: Cataly does not get it"
+            );
+        }
+        assert!(hub.stop().success(), "{case}");
+    }
+}
+
+/// A `[lead.categories.<id>] answer_work` hands the owner's messages in that category's channels
+/// to the open work session it names, whose turn's last words answer in the channel; Cataly does
+/// not get them. Naming a work session that is not open, or one closed since, leaves them with
+/// Cataly.
+#[test]
+fn a_category_hands_its_messages_to_its_open_work_session() {
+    const CATEGORY: &str = "600000000000000900";
+    for (desk, open, closed) in [
+        ("w-3", true, false),
+        ("nobody", false, false),
+        ("w-3", false, true),
+    ] {
+        let fake = FakeDiscord::start();
+        let source = "800000000000000197";
+        let (mut hub, file, asked) = lane_thread_to_lead(
+            &fake,
+            source,
+            "",
+            &format!("[lead.categories.{CATEGORY}]\nanswer_work = \"{desk}\"\n"),
+            Some(CATEGORY),
+        );
+        if closed {
+            hub.call(
+                "lane",
+                json!({ "op": "close", "key": "w-3", "note": "done" }),
+            )
+            .unwrap();
+            hub.until(WAIT, || {
+                let lanes = hub.json(&["status", "work", "--all", "--json"]);
+                (lanes[0]["state"] == "closed").then_some(())
+            });
+        }
+        let text = "what did the run show?";
+        fake.say(FakeDiscord::message(CH, asked, OWNER, text));
+        let in_lane = || {
+            std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .contains(text)
+        };
+        let lane_words = |f: &FakeDiscord| {
+            f.bot_messages(CH)
+                .into_iter()
+                .find(|m| m["content"] == "lane words")
+        };
+        if open {
+            let answer = fake.wait(WAIT, lane_words);
+            assert_eq!(
+                answer["message_reference"]["message_id"],
+                asked.to_string(),
+                "the answer is the message's reply: {answer}"
+            );
+            assert!(in_lane());
+            assert!(
+                std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains("[answer] This message is from a room your category hands you")
+            );
+            assert!(!requests(&hub).iter().any(|r| r.contains(text)));
+            let s = status(&hub);
+            assert_eq!(s["counts"]["owed_open"], 0, "no reply is owed: {s}");
+        } else {
+            hub.until(WAIT, || {
+                requests(&hub)
+                    .iter()
+                    .any(|r| r.contains(text))
+                    .then_some(())
+            });
+            fake.wait(WAIT, |f| {
+                f.bot_messages(CH)
+                    .into_iter()
+                    .find(|m| m["content"] == "lead answer")
+            });
+            assert!(!in_lane());
+            assert!(lane_words(&fake).is_none());
+        }
+        assert!(hub.stop().success(), "{desk}, closed: {closed}");
+    }
+}
+
+/// The category `answer_work` tests use: `CH` is in it, and it hands its messages to `w-3`.
+const DESK_CATEGORY: &str = "600000000000000900";
+
+/// A started hub whose category hands `CH`'s messages to the open work session `w-3`, which owns
+/// the thread started from `source` (see [`lane_thread_to_lead`]). The message that started the
+/// thread, which these tests never hand on, is gone from the history, so a catch-up after a hub
+/// restart does not find it.
+fn desk_hub(fake: &FakeDiscord, source: &str) -> (TestHub, String, u64) {
+    let made = lane_thread_to_lead(
+        fake,
+        source,
+        "",
+        &format!("[lead.categories.{DESK_CATEGORY}]\nanswer_work = \"w-3\"\n"),
+        Some(DESK_CATEGORY),
+    );
+    fake.remove(CH, source);
+    fake.remove(source, source);
+    made
+}
+
+/// The bot's posts in `room` that carry `marker`.
+fn posts_with(fake: &FakeDiscord, room: &str, marker: &str) -> Vec<String> {
+    fake.bot_messages(room)
+        .into_iter()
+        .filter_map(|m| m["content"].as_str().map(str::to_string))
+        .filter(|c| c.contains(marker))
+        .collect()
+}
+
+/// Waits until work session `w-3` runs with no turn under way.
+fn desk_idle(hub: &TestHub) {
+    hub.until(WAIT, || {
+        let lanes = hub.json(&["status", "work", "--all", "--json"]);
+        (lanes[0]["state"] == "running" && lanes[0]["agent"] == "idle").then_some(())
+    });
+}
+
+/// Waits until `file` holds `text`.
+fn in_file(hub: &TestHub, file: &str, text: &str) {
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .contains(text)
+            .then_some(())
+    });
+}
+
+/// A desk answer longer than the session event's 1,536 characters is posted whole, read from the
+/// session file and split by the usual Discord posting: every word arrives once, the first one
+/// included.
+#[test]
+fn a_long_desk_answer_is_posted_whole_in_parts() {
+    let fake = FakeDiscord::start();
+    let (mut hub, _file, asked) = desk_hub(&fake, "800000000000000198");
+    let words: Vec<String> = (0..900).map(|n| format!("W{n:04}")).collect();
+    let answer = words.join(" ");
+    hub.fixture("omp", "lane-answer.json", Some(&json!(answer).to_string()));
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "the long one"));
+    let last = words.last().unwrap();
+    let parts = fake.wait(WAIT, |f| {
+        let parts = posts_with(f, CH, "W0");
+        parts.iter().any(|p| p.contains(last)).then_some(parts)
+    });
+    assert!(
+        parts.len() >= 3,
+        "{} parts of {} bytes",
+        parts.len(),
+        answer.len()
+    );
+    let posted = parts.join(" ");
+    for word in &words {
+        assert_eq!(posted.matches(word.as_str()).count(), 1, "{word}");
+    }
+    assert!(hub.stop().success());
+}
+
+/// A message the work session took in, whose turn the hub's restart cut short, answers nothing:
+/// the next turn, started by something else (`work.send`), answers in the session's own thread,
+/// not in the room of that earlier message.
+#[test]
+fn a_turn_cut_by_a_restart_leaves_its_room_to_no_later_turn() {
+    let fake = FakeDiscord::start();
+    let source = "800000000000000199";
+    let (mut hub, file, asked) = desk_hub(&fake, source);
+    for (name, text) in [("hold", "A_HOLD"), ("hold-busy", ""), ("no-boundary", "")] {
+        hub.fixture("omp", name, Some(text));
+    }
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("OLD_TURN").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "A_HOLD"));
+    in_file(&hub, &file, "A_HOLD");
+    assert!(hub.stop().success());
+    for name in ["hold", "hold-busy", "no-boundary"] {
+        hub.fixture("omp", name, None);
+    }
+    hub.start();
+    desk_idle(&hub);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("LATER_TURN").to_string()),
+    );
+    hub.call(
+        "lane",
+        json!({ "op": "send", "key": "w-3", "text": "an unrelated request" }),
+    )
+    .unwrap();
+    fake.wait(WAIT, |f| posts_with(f, source, "LATER_TURN").pop());
+    assert!(
+        posts_with(&fake, CH, "LATER_TURN").is_empty(),
+        "not in the old room"
+    );
+    assert!(hub.stop().success());
+}
+
+/// A category request with no model reply must not receive the next local `work.send` result.
+#[test]
+fn an_unanswered_category_request_does_not_get_a_local_work_reply() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000201";
+    let (mut hub, file, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    hub.fixture("omp", "limit-commentary", Some(""));
+    hub.fixture("omp", "limit", Some("NO_MODEL_REPLY"));
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "NO_MODEL_REPLY"));
+    in_file(&hub, &file, "NO_MODEL_REPLY");
+    desk_idle(&hub);
+    hub.fixture("omp", "limit", None);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("LOCAL_WORK_RESULT").to_string()),
+    );
+    hub.call(
+        "lane",
+        json!({ "op": "send", "key": "w-3", "text": "unrelated local work" }),
+    )
+    .unwrap();
+    fake.wait(WAIT, |f| posts_with(f, thread, "LOCAL_WORK_RESULT").pop());
+    desk_idle(&hub);
+
+    // A later request's answer proves the relay read past the local result.
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("CATEGORY_RESULT").to_string()),
+    );
+    let next = now_id();
+    fake.say(FakeDiscord::message(
+        CH,
+        next,
+        OWNER,
+        "new category request",
+    ));
+    fake.wait(WAIT, |f| posts_with(f, CH, "CATEGORY_RESULT").pop());
+    assert_eq!(posts_with(&fake, thread, "LOCAL_WORK_RESULT").len(), 1);
+    for room in [thread, CH] {
+        assert!(
+            posts_with(&fake, room, "COMMENTARY_ONLY").is_empty(),
+            "{room}"
+        );
+    }
+    assert!(
+        posts_with(&fake, CH, "LOCAL_WORK_RESULT").is_empty(),
+        "the unanswered request got the local work's result: {:?}",
+        fake.bot_messages(CH)
+    );
+    assert!(hub.stop().success());
+}
+
+/// An unsuccessful model attempt is not the end of the run while OMP is retrying it.
+#[test]
+fn a_category_reply_after_omp_retries_is_posted_once() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000202";
+    let (mut hub, file, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    hub.fixture("omp", "retry-turn", Some("CONTINUE_RETRY"));
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("RETRY_RESULT").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "CONTINUE_RETRY"));
+    in_file(&hub, &file, "\"stopReason\":\"error\"");
+    fake.wait(WAIT, |f| posts_with(f, CH, "RETRY_RESULT").pop());
+    hub.until(WAIT, || {
+        (answer_state(&hub, &asked.to_string()) == "posted").then_some(())
+    });
+    assert_eq!(posts_with(&fake, CH, "RETRY_RESULT").len(), 1);
+    assert_eq!(
+        posts_with(&fake, thread, "RETRY_RESULT"),
+        Vec::<String>::new()
+    );
+    assert!(hub.stop().success());
+}
+
+/// A failed Discord create doesn't drop an answer or redirect another room's reply.
+#[test]
+fn a_rejected_category_answer_retries_in_its_original_room() {
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000203";
+    let (mut hub, _, asked) = desk_hub(&fake, thread);
+    desk_idle(&hub);
+    let path = format!("/channels/{CH}/messages");
+    fake.script_in(CH, &[400; 32]);
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("RETRY_AFTER_REFUSAL").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "retry this create"));
+    fake.wait(WAIT, |f| (!f.calls("POST", &path).is_empty()).then_some(()));
+    assert_eq!(
+        posts_with(&fake, CH, "RETRY_AFTER_REFUSAL"),
+        Vec::<String>::new()
+    );
+    fake.unscript_in(CH);
+    let _ = fake.wait(WAIT, |f| posts_with(f, CH, "RETRY_AFTER_REFUSAL").pop());
+    assert!(hub.stop().success());
+    assert_eq!(posts_with(&fake, CH, "RETRY_AFTER_REFUSAL").len(), 1);
+    assert_eq!(
+        posts_with(&fake, thread, "RETRY_AFTER_REFUSAL"),
+        Vec::<String>::new()
+    );
+}
+
+/// A desk answer whose post the hub's crash cut short (Discord made the message, its answer to
+/// the hub was lost) is posted again after the restart under the same nonce, so the room shows it
+/// once; a later restart posts it no more.
+#[test]
+fn a_desk_answer_cut_off_before_its_post_is_posted_once_after_the_restart() {
+    let fake = FakeDiscord::start();
+    let source = "800000000000000200";
+    let (mut hub, file, asked) = desk_hub(&fake, source);
+    hub.fixture("omp", "hold", Some("POSTGAP"));
+    hub.fixture(
+        "omp",
+        "lane-answer.json",
+        Some(&json!("GAP_ANSWER").to_string()),
+    );
+    fake.say(FakeDiscord::message(CH, asked, OWNER, "POSTGAP"));
+    in_file(&hub, &file, "POSTGAP");
+    let held = fake.hold_create(CH);
+    hub.fixture("omp", "release", Some(""));
+    fake.wait(WAIT, |f| posts_with(f, CH, "GAP_ANSWER").pop());
+    // A change after the post began must not redirect it or cancel its retry.
+    category_answer_restart::set_desk(&hub, None);
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    // A graceful stop would wait for the post: the hub dies with it on the wire.
+    hub.crash();
+    drop(held);
+    for name in ["hold", "release"] {
+        hub.fixture("omp", name, None);
+    }
+    let creates = || {
+        fake.creates()
+            .iter()
+            .filter(|c| c.path == format!("/channels/{CH}/messages"))
+            .count()
+    };
+    let before = creates();
+    hub.start();
+    fake.wait(WAIT, |_| (creates() > before).then_some(()));
+    desk_idle(&hub);
+    assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
+    assert!(hub.stop().success());
+    hub.start();
+    desk_idle(&hub);
+    assert_eq!(posts_with(&fake, CH, "GAP_ANSWER").len(), 1);
+    assert!(hub.stop().success());
+    assert_eq!(
+        posts_with(&fake, source, "GAP_ANSWER"),
+        Vec::<String>::new()
+    );
 }
 
 /// With `follow_threads = false` the hub reads no threads, so the answer stays in the channel and

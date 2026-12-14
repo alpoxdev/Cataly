@@ -1,11 +1,102 @@
 //! The lead's stream jobs, once-only owner messages, owed-reply reminders and small `meta` values.
 //! Each write is one savepoint in the writer's transaction.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::relay::RESTART_RESULT_SUFFIX;
 use super::{Reads, host};
 use crate::host::inbox;
+
+/// The `meta` key prefix of a session file's process starts, followed by the file's path.
+const PROCESS_STARTS: &str = "process_starts:";
+const TURN_ENDS: &str = "turn_ends:";
+
+/// Direct boundaries in a session journal. IDs, unlike byte offsets, survive an OMP
+/// rewrite (for instance when a retry annotates an earlier error).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AnswerBounds {
+    pub(crate) starts: Vec<String>,
+    pub(crate) ends: BTreeMap<String, TurnBoundary>,
+    /// Tern doesn't report the assistant message in its end event. Its answers retain the
+    /// existing interpretation of a live transcript.
+    pub(crate) untracked_ends: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnBoundary {
+    Continued,
+    EndedWithoutAnswer,
+    Answered,
+}
+
+/// End events keep flowing while an ambiguous outcome is matched to its journal
+/// entry. Only readers of that journal must wait for the write, including on retry.
+pub(crate) struct Recording {
+    store: super::Store,
+    file: String,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.store.readers.turn_writes.send_modify(|pending| {
+            if let Some(n) = pending.get_mut(&self.file) {
+                *n -= 1;
+                if *n == 0 {
+                    pending.remove(&self.file);
+                }
+            }
+        });
+    }
+}
+
+impl super::Store {
+    /// A second SQL read is necessary only when a boundary write overlapped a scan.
+    pub(crate) fn boundary_changes(&self) -> impl Fn() -> bool + use<> {
+        let writes = self.readers.turn_writes.subscribe();
+        move || writes.has_changed().unwrap_or(true)
+    }
+
+    pub(crate) fn recording_turn(&self, file: &str) -> Recording {
+        self.readers.turn_writes.send_modify(|pending| {
+            *pending.entry(file.into()).or_default() += 1;
+        });
+        Recording {
+            store: self.clone(),
+            file: file.into(),
+        }
+    }
+
+    pub(crate) async fn answer_bounds(
+        &self,
+        file: String,
+    ) -> Result<AnswerBounds, super::StoreError> {
+        if self.readers.turn_writes.borrow().contains_key(&file) {
+            let mut writes = self.readers.turn_writes.subscribe();
+            writes
+                .wait_for(|pending| !pending.contains_key(&file))
+                .await
+                .map_err(|_| super::StoreError::WriterGone)?;
+        }
+        self.read(move |r| r.answer_bounds(&file)).await
+    }
+}
+
+/// Session maintenance keeps current and resumable bindings. Drop the journal metadata
+/// with the last attempt, unless retained delivery evidence still names that file.
+pub(super) fn prune_answer_bounds(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM meta WHERE (key GLOB ?1 OR key GLOB ?2) AND \
+         substr(key, instr(key, ':') + 1) NOT IN (\
+             SELECT session_file FROM sessions WHERE session_file IS NOT NULL \
+             UNION SELECT expected_file FROM sessions WHERE expected_file IS NOT NULL \
+             UNION SELECT session_file FROM deliveries)",
+        params![format!("{PROCESS_STARTS}*"), format!("{TURN_ENDS}*")],
+    )
+    .map(drop)
+}
 
 /// Reminders per owed reply the stop gate gives (DESIGN 12.2 C8).
 pub(crate) const REMINDERS_MAX: i64 = 3;
@@ -79,6 +170,18 @@ pub(crate) enum LeadWrite {
     Meta {
         key: String,
         value: String,
+    },
+    /// The hub starts an OMP process on `file` immediately after `entry`.
+    ProcessStart {
+        file: String,
+        entry: String,
+    },
+    /// OMP's report at this persisted assistant entry, distinguishing a failed loop that will
+    /// continue from a run that is over.
+    TurnEnd {
+        file: String,
+        entry: String,
+        outcome: TurnBoundary,
     },
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
@@ -159,6 +262,45 @@ pub(crate) enum LeadDone {
     Count(usize),
 }
 
+/// Idempotent update of a session journal's boundary records.
+fn boundary(
+    tx: &Transaction<'_>,
+    key: &str,
+    entry: &str,
+    end: Option<TurnBoundary>,
+) -> rusqlite::Result<LeadDone> {
+    let kept: Option<String> = tx
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?;
+    let value = if let Some(end) = end {
+        let mut ends: BTreeMap<String, TurnBoundary> = boundaries_of(kept.as_deref());
+        if ends.insert(entry.into(), end) == Some(end) {
+            return Ok(LeadDone::Count(0));
+        }
+        serde_json::to_string(&ends)
+    } else {
+        let mut starts: Vec<String> = boundaries_of(kept.as_deref());
+        if starts.iter().any(|id| id == entry) {
+            return Ok(LeadDone::Count(0));
+        }
+        starts.push(entry.into());
+        serde_json::to_string(&starts)
+    }
+    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    Ok(LeadDone::Count(tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?))
+}
+
+/// A missing or unreadable boundary record counts as none.
+fn boundaries_of<T: serde::de::DeserializeOwned + Default>(value: Option<&str>) -> T {
+    value
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default()
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::Result<LeadDone> {
     Ok(match w {
         LeadWrite::StreamSave { name, spec } => LeadDone::Count(tx.execute(
@@ -179,6 +321,14 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?),
+        LeadWrite::ProcessStart { file, entry } => {
+            boundary(tx, &format!("{PROCESS_STARTS}{file}"), entry, None)?
+        }
+        LeadWrite::TurnEnd {
+            file,
+            entry,
+            outcome,
+        } => boundary(tx, &format!("{TURN_ENDS}{file}"), entry, Some(*outcome))?,
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
         LeadWrite::ResetOnce { owner, target } => reset_once(tx, owner, target, now)?,
         LeadWrite::Superkit {
@@ -443,6 +593,14 @@ impl Reads {
         self.0
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()
+    }
+
+    fn answer_bounds(&self, file: &str) -> rusqlite::Result<AnswerBounds> {
+        Ok(AnswerBounds {
+            starts: boundaries_of(self.meta(&format!("{PROCESS_STARTS}{file}"))?.as_deref()),
+            ends: boundaries_of(self.meta(&format!("{TURN_ENDS}{file}"))?.as_deref()),
+            untracked_ends: false,
+        })
     }
 
     /// Requests a 0.2.10 lead left open in the request log, oldest first. Nothing writes the log

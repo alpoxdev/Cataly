@@ -7,6 +7,13 @@
   Issue forms guide bug reports and feature requests.
 - The Discord Models menu adds suggestions and thinking levels from the selected
   headless OMP session. Settings also accept `persistent` for OMP versions that support it.
+- Set `work_threads = "work"` or `"cataly"` in `[cataly.categories.<id>]` to choose who
+  answers in that Discord category's work threads. Reports, last words, alerts and Cataly's
+  answer to the starting message follow the same choice. Other threads keep the global setting.
+  Set `answer_work = "<key>"` to have an open local headless work session answer the category's
+  other messages in the rooms they came from. Changing or removing that setting affects only
+  new hand-offs. Before rolling back, remove the category tables, reload the config and
+  let pending work replies finish posting.
 - Status reports the digest of the settings actually applied, even if the file has
   changed since. Earlier-conversation lookup no longer records a reply before it
   reaches the outbox or repeats it when the same write is retried.

@@ -1026,6 +1026,7 @@ impl Port {
                 role,
                 text: kept,
                 truncated,
+                assistant: None,
             },
         );
     }

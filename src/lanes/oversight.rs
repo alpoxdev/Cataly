@@ -69,7 +69,7 @@ impl<R: Runtime> Lanes<R> {
         let uploads = attach::of_report(rec, &r.attach)?;
         let needs = r.needs.map(evidence::Needs::as_str);
         let text = r.text.trim();
-        let cataly = self.cataly_thread(rec);
+        let cataly = self.cataly_thread(rec).await;
         let relay = if cataly {
             HELD_FOR_CATALY
         } else {
@@ -159,11 +159,12 @@ impl<R: Runtime> Lanes<R> {
     /// Whether the lane's Discord thread is Cataly's (`[cataly] work_threads = "cataly"`): Cataly
     /// takes the owner's messages there and decides what goes in it, so the hub posts none of the
     /// lane's own text there; Cataly hears it instead.
-    fn cataly_thread(&self, rec: &Record) -> bool {
-        rec.thread
-            .as_deref()
-            .is_some_and(|t| t.starts_with("discord:"))
-            && self.cfg().lead_takes_lane_threads()
+    /// [`Lanes::cataly_takes`] decides it by the thread's Discord category.
+    async fn cataly_thread(&self, rec: &Record) -> bool {
+        match rec.discord_thread() {
+            Some(thread) => self.cataly_takes(Some(thread)).await,
+            None => false,
+        }
     }
 
     /// At hub start: the newest report of the lane's run, when it is a progress report not yet
@@ -198,7 +199,7 @@ impl<R: Runtime> Lanes<R> {
                 .get_mut("attach")
                 .and_then(|v| serde_json::from_value(v.take()).ok())
                 .unwrap_or_default();
-            if self.cataly_thread(&rec) {
+            if self.cataly_thread(&rec).await {
                 self.hold_unposted_progress(&rec, &row, needs, !uploads.is_empty())
                     .await;
             } else {
@@ -228,7 +229,7 @@ impl<R: Runtime> Lanes<R> {
         );
         for delay in HOLD_RETRIES.iter().copied().map(Some).chain([None]) {
             // A reload stops the next attempt; an already queued write keeps its route.
-            if self.starts.stopping.load(Ordering::Acquire) || !self.cataly_thread(rec) {
+            if self.starts.stopping.load(Ordering::Acquire) || !self.cataly_thread(rec).await {
                 return;
             }
             let notice = crate::jobs::event::build("hub", emit.clone(), &[], false, &[], now_ms());
@@ -313,7 +314,8 @@ impl<R: Runtime> Lanes<R> {
     /// A turn of the lane ended without a report: its last words go to its thread once, masked as
     /// the hub's other posts; in Cataly's thread, or when the lane has no thread, they go to
     /// Cataly instead. A report recorded in the turn already spoke for it; one of a later turn
-    /// does not.
+    /// does not. Words that answer a category's message are its reply, which the relay posts
+    /// ([`Lanes::relay_answers`]): they go nowhere else.
     pub(super) async fn turn_words(&self, key: &str, turn: super::life::Turn) {
         let Ok((rec, _)) = self.load(key).await else {
             return;
@@ -330,7 +332,7 @@ impl<R: Runtime> Lanes<R> {
             .read(move |r| r.reported_between(&k, &run, after, until))
             .await
             .unwrap_or(true);
-        if reported {
+        if reported || self.relay_answers(&rec, after, turn.assistant).await {
             return;
         }
         // Without a thread the words reach nobody unless Cataly hears them; like a report that
@@ -343,7 +345,7 @@ impl<R: Runtime> Lanes<R> {
             self.emit(lane_words(key, &turn.words, false).with("turn", "ended"));
             return;
         };
-        if self.cataly_thread(&rec) {
+        if self.cataly_thread(&rec).await {
             self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
             return;
         }

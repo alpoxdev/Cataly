@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::{
+    host::AssistantMessage,
+    store::lead::{AnswerBounds, TurnBoundary},
+};
+
 /// Header search window for a delivery check.
 const HEADER_BYTES: u64 = 64 * 1024;
 /// Header search window when a transcript is reopened.
@@ -1164,6 +1169,9 @@ pub(crate) enum Reply {
     /// The request was handed for an answer with the lead's tool (a line of its text is its
     /// [`tool_request`]): no turn text answers it.
     Tool,
+    /// OMP ended the turn without an answer or the process exited before answering, and the
+    /// request did not come again. A later turn's final message belongs to its own input.
+    Cut,
 }
 
 /// What follows the request tag on the first line of a relay's hand-off envelope.
@@ -1186,11 +1194,22 @@ pub(crate) const TOOL_REQUEST_NAME: &str =
 
 /// One message entry: role, visible text, whether it calls a tool, and the stop reason.
 struct Said {
+    id: Option<String>,
+    parent: Option<String>,
+    assistant: Option<AssistantMessage>,
     offset: u64,
     user: bool,
     text: String,
     tool_call: bool,
     stop: Option<String>,
+    recovered: bool,
+}
+
+impl Said {
+    /// A hand-off starts a line, unlike a reminder or a quoted message naming it.
+    fn carries(&self, tag: &str) -> bool {
+        self.user && self.text.lines().any(|line| line.starts_with(tag))
+    }
 }
 
 /// The custom message type the terminal runtime's bridge delivers with (EXT req. 25).
@@ -1199,7 +1218,7 @@ const DELIVERY_TYPE: &str = "cataly-delivery";
 /// A message entry, or a delivery of the terminal runtime's bridge, which is an input like a user
 /// message.
 fn said(entry: &Value, offset: u64) -> Option<Said> {
-    let (user, content, stop) = match entry.get("type").and_then(Value::as_str)? {
+    let (user, content, message) = match entry.get("type").and_then(Value::as_str)? {
         "custom_message"
             if entry.get("customType").and_then(Value::as_str) == Some(DELIVERY_TYPE) =>
         {
@@ -1212,10 +1231,40 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
                 "assistant" => false,
                 _ => return None,
             };
-            (user, message.get("content"), message.get("stopReason"))
+            (user, message.get("content"), Some(message))
         }
         _ => return None,
     };
+    let (text, tool_call) = message_content(content);
+    let field = |name| message.and_then(|m| m.get(name));
+    Some(Said {
+        id: entry.get("id").and_then(Value::as_str).map(str::to_string),
+        parent: entry
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        assistant: message.and_then(AssistantMessage::of),
+        offset,
+        user,
+        text,
+        tool_call,
+        stop: field("stopReason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        recovered: field("retryRecovery")
+            .and_then(|info| info.get("status"))
+            .and_then(Value::as_str)
+            == Some("recovered"),
+    })
+}
+
+/// The same content rules apply to the assistant in an RPC event and in the journal.
+pub(crate) fn has_final_text(message: &Value) -> bool {
+    let (text, tool_call) = message_content(message.get("content"));
+    !tool_call && !text.trim().is_empty()
+}
+
+fn message_content(content: Option<&Value>) -> (String, bool) {
     let mut text = String::new();
     let mut tool_call = false;
     match content {
@@ -1241,13 +1290,7 @@ fn said(entry: &Value, offset: u64) -> Option<Said> {
         }
         _ => {}
     }
-    Some(Said {
-        offset,
-        user,
-        text,
-        tool_call,
-        stop: stop.and_then(Value::as_str).map(str::to_string),
-    })
+    (text, tool_call)
 }
 
 /// The three fields that decide whether an entry is read at all, taken from its line without
@@ -1327,9 +1370,8 @@ type Places = Vec<(u64, u64)>;
 /// A stretch of the file a reply read went through, and the lines in it that [`said_line`] made an
 /// entry of. A request waiting for its answer is read again from its own position each time, and
 /// what follows it is mostly tool results that say nothing: with the places kept, the next read
-/// takes those lines alone and then only what the file gained. Session files are appended to, never
-/// rewritten, which the kept request positions rely on already; a line that is no longer where it
-/// was drops the stretch, and the file is read as if nothing had been kept.
+/// takes those lines alone and then only what the file gained. OMP rewrites its journal by
+/// replacement, which drops the cache. A line that no longer fits its position also drops it.
 #[derive(Debug, Default)]
 struct Spoken {
     /// The first byte read, a line's first.
@@ -1557,12 +1599,7 @@ fn finish_messages(
 ) -> Result<Vec<Said>> {
     let missing: Vec<&str> = tags
         .iter()
-        .filter(|tag| {
-            !tail
-                .entries
-                .iter()
-                .any(|entry| entry.user && entry.text.contains(tag.as_str()))
-        })
+        .filter(|tag| !tail.entries.iter().any(|entry| entry.carries(tag)))
         .map(String::as_str)
         .collect();
     if missing.is_empty() {
@@ -1591,10 +1628,7 @@ fn finish_messages(
         }
     };
     for tag in missing {
-        let position = if let Some(request) = head
-            .entries
-            .iter()
-            .rfind(|entry| entry.user && entry.text.contains(tag))
+        let position = if let Some(request) = head.entries.iter().rfind(|entry| entry.carries(tag))
         {
             ReplyPosition::Request(request.offset)
         } else {
@@ -1657,8 +1691,7 @@ fn message_lines(
         trim_newline(&mut line);
         if let Some(s) = said_line(&line, at) {
             if !keeping {
-                keeping = s.user
-                    && after.is_some_and(|tags| tags.iter().any(|tag| s.text.contains(*tag)));
+                keeping = after.is_some_and(|tags| tags.iter().any(|tag| s.carries(tag)));
             }
             if keeping {
                 out.entries.push(s);
@@ -1678,12 +1711,17 @@ fn message_lines(
 /// batch). Every later final message before the next input ends a turn OMP started by itself (a
 /// background job's result): it never replaces the answer. A request handed for an answer with the
 /// lead's tool takes none of them, and never takes the answer from an earlier request.
+///
+/// `bounds` records where OMP processes and runs ended. A request not answered before such a
+/// boundary is [`Reply::Cut`]; only its last appearance counts, so a delivery taken in again is
+/// judged from there.
 pub(crate) fn replies(
     path: &Path,
     tags: &[String],
     prefix: &str,
     settled: bool,
     offsets: &mut ReplyOffsets,
+    bounds: &AnswerBounds,
 ) -> Result<Vec<Reply>> {
     if tags.is_empty() {
         offsets.tags.clear();
@@ -1693,7 +1731,7 @@ pub(crate) fn replies(
         return Ok(vec![Reply::Pending; tags.len()]);
     };
     Ok(replies_from_entries(
-        &entries, tags, prefix, settled, offsets,
+        &entries, tags, prefix, settled, offsets, bounds,
     ))
 }
 
@@ -1703,14 +1741,16 @@ fn replies_from_entries(
     prefix: &str,
     settled: bool,
     offsets: &mut ReplyOffsets,
+    bounds: &AnswerBounds,
 ) -> Vec<Reply> {
+    let (starts, ends) = boundary_positions(entries, bounds);
     tags.iter()
         .map(|tag| {
             let Some((at, request)) = entries
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, e)| e.user && e.text.contains(tag.as_str()))
+                .find(|(_, e)| e.carries(tag))
             else {
                 return match offsets.tags.get(tag) {
                     Some(
@@ -1727,7 +1767,11 @@ fn replies_from_entries(
                 .find(tag.as_str())
                 .and_then(|i| request.text.get(i + tag.len()..))
                 .unwrap_or_default();
-            let span = entries.get(at + 1..).unwrap_or_default();
+            // The process that took the request in runs to the next start after it: what follows
+            // is another process's, never this request's turn.
+            let process_end = starts.iter().copied().find(|&end| end >= at);
+            let span_end = process_end.map_or(entries.len(), |end| end + 1);
+            let span = entries.get(at + 1..span_end).unwrap_or_default();
             if tool_line(tag).is_some_and(|line| handed_for_tool(rest, &line)) {
                 if span.iter().any(|e| e.user) {
                     offsets.tags.remove(tag);
@@ -1736,28 +1780,55 @@ fn replies_from_entries(
                 }
                 return Reply::Tool;
             }
-            // A final message counts once anything follows it or the session is idle.
+            // A final message counts once anything follows it, the session is idle or its process
+            // ended.
+            let gone = process_end.is_some();
+            let run_end = ends.iter().find(|&&(end, _)| end > at && end < span_end);
+            let first = run_end.map_or(span, |&(end, _)| span.get(..end - at).unwrap_or_default());
             let counts = |part: &[Said], i: usize, ended: bool| {
-                part.get(i).is_some_and(|e| {
-                    !e.user
-                        && e.stop.as_deref() == Some("stop")
-                        && !e.tool_call
-                        && !e.text.trim().is_empty()
-                        && (settled || ended || i + 1 < part.len())
-                })
+                part.get(i)
+                    .is_some_and(|e| final_message(e) && (settled || ended || i + 1 < part.len()))
             };
-            let Some(answer) = (0..span.len()).find(|&i| counts(span, i, false)) else {
+            let Some(answer) =
+                (0..first.len()).find(|&i| counts(first, i, gone || run_end.is_some()))
+            else {
+                if gone
+                    || run_end
+                        .is_some_and(|&(_, outcome)| outcome == TurnBoundary::EndedWithoutAnswer)
+                {
+                    offsets.tags.remove(tag);
+                    return Reply::Cut;
+                }
                 offsets.remember(tag, ReplyPosition::Request(request.offset));
                 return Reply::Pending;
             };
             let turn = span.get(..answer).unwrap_or_default();
-            if takes_answer(rest, prefix)
-                || turn.iter().any(|e| e.user && takes_answer(&e.text, prefix))
+            // A crash or upgrade may leave no RPC outcome. A final answer immediately
+            // parented by the error in this process proves a retry without another input.
+            // Never infer a retry from a later answer across an abort or unrelated turn.
+            if let Some((i, failed)) = turn
+                .iter()
+                .enumerate()
+                .find(|(_, e)| unresolved_error(e, bounds))
+                && !(i + 1 == answer
+                    && failed.stop.as_deref() == Some("error")
+                    && span.get(answer).is_some_and(|a| a.parent == failed.id))
             {
+                if gone {
+                    offsets.tags.remove(tag);
+                    return Reply::Cut;
+                }
+                offsets.remember(tag, ReplyPosition::Request(request.offset));
+                return Reply::Pending;
+            }
+            let inputs = entries.get(at..at + answer + 1).unwrap_or_default();
+            if latest_reply_request(inputs, prefix, bounds).is_some_and(|latest| latest != tag) {
                 offsets.tags.remove(tag);
                 return Reply::Joined;
             }
-            let after = span.get(answer + 1..).unwrap_or_default();
+            // A new process cannot answer an interrupted request. If it was already answered,
+            // however, lead background work can still finish after a hub restart (#313).
+            let after = entries.get(at + answer + 2..).unwrap_or_default();
             let end = after.iter().position(|e| e.user);
             if end.is_some() {
                 offsets.tags.remove(tag);
@@ -1779,6 +1850,52 @@ fn replies_from_entries(
         .collect()
 }
 
+fn boundary_positions(
+    entries: &[Said],
+    bounds: &AnswerBounds,
+) -> (Vec<usize>, Vec<(usize, TurnBoundary)>) {
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for (at, entry) in entries.iter().enumerate() {
+        if let Some(id) = &entry.id {
+            if bounds.starts.contains(id) {
+                starts.push(at);
+            }
+            if let Some(outcome) = run_end_at(entry, bounds) {
+                ends.push((at, outcome));
+            }
+        }
+    }
+    (starts, ends)
+}
+
+fn run_end_at(entry: &Said, bounds: &AnswerBounds) -> Option<TurnBoundary> {
+    bounds
+        .ends
+        .get(entry.id.as_deref()?)
+        .copied()
+        .filter(|&outcome| outcome != TurnBoundary::Continued)
+}
+
+/// Don't read across a failed loop before OMP proves it continued. The reply reader can see the
+/// next message before the event reader commits the failed loop's outcome.
+fn unresolved_error(entry: &Said, bounds: &AnswerBounds) -> bool {
+    !bounds.untracked_ends
+        && matches!(entry.stop.as_deref(), Some("error" | "aborted"))
+        && !entry.recovered
+        && entry
+            .id
+            .as_ref()
+            .is_some_and(|id| !bounds.ends.contains_key(id))
+}
+
+fn final_message(message: &Said) -> bool {
+    !message.user
+        && message.stop.as_deref() == Some("stop")
+        && !message.tool_call
+        && !message.text.trim().is_empty()
+}
+
 /// The line a request with `tag` (`[<relay> <room>/<message>]`) carries when it was handed for an
 /// answer with the lead's tool.
 fn tool_line(tag: &str) -> Option<String> {
@@ -1794,28 +1911,128 @@ fn handed_for_tool(rest: &str, line: &str) -> bool {
     rest.lines().any(|l| l.trim_end() == line)
 }
 
-/// Whether `text` carries a request of `prefix` that the turn's final message answers: a hand-off
-/// (its tag starts a line followed by [`REQUEST_FROM_OWNER`], as the envelope puts it; a reminder
-/// or recap only names a tag) not handed for the lead's tool.
-fn takes_answer(text: &str, prefix: &str) -> bool {
+/// The latest request a final message answers, or none when its turn had no eligible request.
+///
+/// | Entry read backwards before the assistant message | Decision |
+/// | --- | --- |
+/// | Recorded process start or finished run (including failure) | Stop; no older request counts. |
+/// | Earlier final answer (its request is already answered) | Stop; no older request counts. |
+/// | Owner's relay hand-off for a final reply | Use its last eligible request tag. |
+/// | Untagged `work.send` steer, tool answer hand-off, background input, or continued loop | Keep looking. |
+///
+/// The relay selects the reply with this rule; the work thread omits words only when the
+/// same rule selects an external room.
+fn latest_reply_request<'a>(
+    entries: &'a [Said],
+    prefix: &'a str,
+    bounds: &AnswerBounds,
+) -> Option<&'a str> {
+    entries
+        .iter()
+        .rev()
+        .take_while(|e| {
+            run_end_at(e, bounds).is_none()
+                && e.id.as_ref().is_none_or(|id| !bounds.starts.contains(id))
+                && !final_message(e)
+        })
+        .filter(|e| e.user)
+        .find_map(|e| answered_tags(&e.text, prefix).last())
+}
+
+/// Final-reply tags on an envelope line, excluding quoted text, recaps and tool answers.
+fn answered_tags<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> {
     let mut at = 0;
-    text.split_inclusive('\n').any(|line| {
+    text.split_inclusive('\n').filter_map(move |line| {
         let start = at;
         at += line.len();
-        let Some(tag) = line
+        let tag = line
             .starts_with(prefix)
             .then(|| line.find(']').and_then(|end| line.get(..=end)))
             .flatten()
             .filter(|tag| {
                 line.get(tag.len()..)
                     .is_some_and(|r| r.starts_with(REQUEST_FROM_OWNER))
-            })
-        else {
-            return false;
-        };
+            })?;
         let rest = text.get(start + tag.len()..).unwrap_or_default();
-        !tool_line(tag).is_some_and(|tool| handed_for_tool(rest, &tool))
+        (!tool_line(tag).is_some_and(|tool| handed_for_tool(rest, &tool))).then_some(tag)
     })
+}
+
+/// The request tag that [`replies`] would associate with this assistant message. The caller
+/// checks who took that exact hand-off. Search before the tail under the relay's
+/// usual bounds too: a long tool result must not make a reply appear in both rooms.
+pub(crate) fn reply_request(
+    path: &Path,
+    message: &AssistantMessage,
+    prefix: &str,
+    bounds: &AnswerBounds,
+) -> Result<Option<String>> {
+    let entries = match message_entries(path, &[prefix.into()], &mut ReplyOffsets::default()) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return Ok(None),
+        Err(TranscriptError::TooLarge) => recent_messages(path)?,
+        Err(e) => return Err(e),
+    };
+    let Some((end, _)) = find_assistant(&entries, message) else {
+        return Ok(None);
+    };
+    Ok(
+        latest_reply_request(entries.get(..end).unwrap_or_default(), prefix, bounds)
+            .map(str::to_owned),
+    )
+}
+
+fn recent_messages(path: &Path) -> Result<Vec<Said>> {
+    let started = Instant::now();
+    let mut file = read_only(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(SEARCH_TAIL);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = BufReader::new(file.take(len - start));
+    let start = if start > 0 {
+        start + tail.skip_until(b'\n')? as u64
+    } else {
+        0
+    };
+    let found = message_lines(&mut tail, start, started, None)?;
+    if !found.complete {
+        return Err(TranscriptError::Io(
+            "session tail not read within budget".into(),
+        ));
+    }
+    Ok(found.entries)
+}
+
+/// Last meaningful journal entry before a local resume. Non-message entries cannot be
+/// requests or replies. Missing IDs (older/fake OMP) do not prove a boundary.
+pub(crate) fn last_message_id(path: &Path) -> Result<Option<String>> {
+    Ok(recent_messages(path)?.pop().and_then(|e| e.id))
+}
+
+/// Identifies the assistant message from the terminal RPC event in the journal. The event
+/// carries the assistant message timestamp and, when available, its provider response ID.
+/// OMP's RPC `messageId` is not the persisted ID. Without an unambiguous match, record nothing.
+pub(crate) fn ended_message(
+    path: &Path,
+    message: &AssistantMessage,
+) -> Result<Option<(String, bool)>> {
+    let recent = recent_messages(path)?;
+    Ok(
+        find_assistant(&recent, message)
+            .and_then(|(_, e)| Some((e.id.clone()?, !final_message(e)))),
+    )
+}
+
+fn find_assistant<'a>(
+    entries: &'a [Said],
+    message: &AssistantMessage,
+) -> Option<(usize, &'a Said)> {
+    let mut found = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.assistant.as_ref() == Some(message));
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
 }
 
 /// [`replies`] on the blocking pool.
@@ -1825,10 +2042,11 @@ pub(crate) async fn read_replies(
     prefix: String,
     settled: bool,
     offsets: Arc<Mutex<ReplyOffsets>>,
+    bounds: AnswerBounds,
 ) -> Result<Vec<Reply>> {
     tokio::task::spawn_blocking(move || {
         let mut offsets = offsets.lock().unwrap_or_else(PoisonError::into_inner);
-        match replies(&path, &tags, &prefix, settled, &mut offsets) {
+        match replies(&path, &tags, &prefix, settled, &mut offsets, &bounds) {
             Err(TranscriptError::TooLarge) => {
                 // A turn already in flight can cross the hard limit before rollover. A tagged
                 // answer entirely in the bounded tail still proves the reply.
@@ -1849,6 +2067,7 @@ pub(crate) async fn read_replies(
                     &prefix,
                     settled,
                     &mut ReplyOffsets::default(),
+                    &bounds,
                 ))
             }
             result => result,
@@ -2249,6 +2468,260 @@ mod tests {
         }
     }
 
+    /// A process start splits the file: a request taken in before it and not answered before it
+    /// gets no later process's final message (`Cut`), while the same file without the start
+    /// gives that message as before; a request the next process took in again is answered from
+    /// its last appearance; a steer into a running turn, with no start between, is joined as
+    /// always; and an answer given before the start still takes the lead's background results.
+    #[test]
+    fn a_process_start_ends_the_turns_before_it() {
+        use serde_json::json;
+        let dir = crate::sys::fs::tests::scratch("replies-starts");
+        let path = dir.join("s.jsonl");
+        let user = |t: &str| {
+            json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": t}]}}).to_string()
+        };
+        let said = |t: &str| {
+            json!({"type": "message", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": t}], "stopReason": "stop"}})
+            .to_string()
+        };
+        let request =
+            |id: &str| format!("[cataly:{id}] from owner\n[d {id}]{REQUEST_FROM_OWNER}, room r");
+        // Writes the file, each part one process's, with the last entry before each start.
+        let write = |parts: &[&[String]]| -> AnswerBounds {
+            let mut text = String::new();
+            let mut bounds = AnswerBounds::default();
+            let mut n = 0;
+            for part in parts {
+                if n != 0 {
+                    bounds.starts.push(n.to_string());
+                }
+                for line in *part {
+                    n += 1;
+                    let mut entry: Value = serde_json::from_str(line).unwrap();
+                    entry["id"] = json!(n.to_string());
+                    text.push_str(&entry.to_string());
+                    text.push('\n');
+                }
+            }
+            fs::write(&path, text).unwrap();
+            bounds
+        };
+        let read = |tags: &[&str], bounds: &AnswerBounds| {
+            let tags: Vec<String> = tags.iter().map(|t| format!("[d {t}]")).collect();
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                true,
+                &mut ReplyOffsets::default(),
+                bounds,
+            )
+            .unwrap()
+        };
+        let answer = |text: &str, open: bool| Reply::Answer {
+            text: text.into(),
+            more: Vec::new(),
+            open,
+        };
+        // Cut by a restart, then a turn of something else.
+        let starts = write(&[
+            &[user(&request("a"))],
+            &[
+                user("[cataly:x] from cataly\nunrelated work"),
+                said("unrelated answer"),
+            ],
+        ]);
+        assert_eq!(read(&["a"], &starts), [Reply::Cut]);
+        assert_eq!(
+            read(&["a"], &AnswerBounds::default()),
+            [answer("unrelated answer", true)],
+            "without the start the next turn's message was taken for its answer"
+        );
+        // Taken in again by the next process (a delivery it got again).
+        let starts = write(&[
+            &[user(&request("b"))],
+            &[user(&request("b")), said("for b")],
+        ]);
+        assert_eq!(read(&["b"], &starts), [answer("for b", true)]);
+        // A steer into the running turn: no start between, the later request takes the answer.
+        let starts = write(&[&[user(&request("c")), user(&request("d")), said("for both")]]);
+        assert_eq!(
+            read(&["c", "d"], &starts),
+            [Reply::Joined, answer("for both", true)]
+        );
+        // Answered before the start: the answer stands and OMP may still finish background work
+        // before another owner input.
+        let starts = write(&[
+            &[user(&request("e")), said("for e")],
+            &[said("a later process's own")],
+        ]);
+        assert_eq!(
+            read(&["e"], &starts),
+            [Reply::Answer {
+                text: "for e".into(),
+                more: vec!["a later process's own".into()],
+                open: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_failed_entry_is_not_a_turn_boundary_without_omp_ending_the_run() {
+        let entry = |id: &str, role: &str, stop: &str, text: &str| {
+            serde_json::json!({"type": "message", "id": id, "message": {
+                "role": role, "stopReason": stop, "content": text
+            }})
+        };
+        let read = |messages: &[Value], outcome: Option<TurnBoundary>| {
+            let entries: Vec<_> = messages.iter().filter_map(|line| said(line, 0)).collect();
+            let mut bounds = AnswerBounds::default();
+            if let Some(outcome) = outcome {
+                bounds.ends.insert("failure".into(), outcome);
+            }
+            replies_from_entries(
+                &entries,
+                &["[d r/1]".into()],
+                "[d ",
+                true,
+                &mut ReplyOffsets::default(),
+                &bounds,
+            )
+        };
+        let user = "[d r/1] request from the owner";
+        let first = entry("first", "user", "", user);
+        let error = entry("failure", "assistant", "error", "");
+        let recover = entry("recovered", "assistant", "stop", "retried answer");
+        assert_eq!(
+            read(&[first.clone(), error.clone(), recover.clone()], None),
+            [Reply::Pending],
+            "the file may get ahead of the event"
+        );
+        let answer = Reply::Answer {
+            text: "retried answer".into(),
+            more: Vec::new(),
+            open: true,
+        };
+        assert_eq!(
+            read(
+                &[first.clone(), error, recover.clone()],
+                Some(TurnBoundary::Continued)
+            ),
+            std::slice::from_ref(&answer)
+        );
+        let abort = entry("failure", "assistant", "aborted", "");
+        let unrelated = entry("local", "user", "", "work.send");
+        assert_eq!(
+            read(
+                &[first.clone(), abort.clone(), unrelated, recover.clone()],
+                Some(TurnBoundary::EndedWithoutAnswer)
+            ),
+            [Reply::Cut]
+        );
+        let replay = entry("replayed", "user", "", user);
+        assert_eq!(
+            read(
+                &[first, abort, replay, recover],
+                Some(TurnBoundary::EndedWithoutAnswer)
+            ),
+            [answer]
+        );
+    }
+
+    /// The entries OMP 19.4.11 and 19.5.1 wrote when a lead steer arrived while the answer to a
+    /// category's message streamed: one run holds the answer, the steer and a second answer, and
+    /// only the second answer ends it. The relay replies with the first answer; the second is the
+    /// work session's own words, so its thread is not told to stay silent about them.
+    #[test]
+    fn a_late_steer_after_a_category_answer_keeps_its_answer_in_the_work_thread() {
+        use serde_json::json;
+        let dir = crate::sys::fs::tests::scratch("late-steer");
+        let path = dir.join("s.jsonl");
+        let tag = "[discord 600000000000000001/1581368294709919745]";
+        for (version, ids, at) in [
+            (
+                "19.5.1",
+                ["c22aa9d9", "097e2320", "1d279aad", "ae1e8c0c"],
+                1_797_098_303_710_i64,
+            ),
+            (
+                "19.4.11",
+                ["4849c088", "a13d0682", "ec85796e", "92fcba8e"],
+                1_797_098_617_830,
+            ),
+        ] {
+            let answer = |id: &str, ts: i64, response: &str, text: &str| {
+                json!({"type": "message", "id": id, "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": text}], "stopReason": "stop",
+                    "timestamp": ts, "responseId": response}})
+            };
+            let user = |id: &str, ts: i64, text: String| {
+                json!({"type": "message", "id": id, "message": {"role": "user",
+                    "content": [{"type": "text", "text": text}], "timestamp": ts}})
+            };
+            let lines = [
+                json!({"type": "session", "id": "x"}),
+                user(
+                    ids[0],
+                    at,
+                    format!(
+                        "[cataly:aaaa] from owner\n{tag}{REQUEST_FROM_OWNER} (authenticated), \
+                         room 600000000000000001\nThe owner wrote:\n> question"
+                    ),
+                ),
+                answer(ids[1], at + 50, "fx-1", "CATEGORY_ANSWER_PART"),
+                user(
+                    ids[2],
+                    at + 65,
+                    "[cataly:bbbb] from lead\nPlease also report the disk usage.".into(),
+                ),
+                answer(ids[3], at + 2_178, "fx-2", "STEER_ANSWER_2"),
+            ];
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(&path, text + "\n").unwrap();
+            let mut bounds = AnswerBounds::default();
+            bounds.ends.insert(ids[3].into(), TurnBoundary::Answered);
+            let message = |ts: i64, response: &str| AssistantMessage {
+                timestamp: ts,
+                response: Some(response.into()),
+                stop: "stop".into(),
+            };
+            let takes =
+                |ts, response| reply_request(&path, &message(ts, response), "[discord ", &bounds);
+            assert_eq!(
+                takes(at + 50, "fx-1").unwrap().as_deref(),
+                Some(tag),
+                "{version}: the reply"
+            );
+            assert!(
+                takes(at + 2_178, "fx-2").unwrap().is_none(),
+                "{version}: the late steer's answer goes to the work thread"
+            );
+            assert_eq!(
+                replies(
+                    &path,
+                    &[tag.to_string()],
+                    "[discord ",
+                    true,
+                    &mut ReplyOffsets::default(),
+                    &bounds
+                )
+                .unwrap(),
+                [Reply::Answer {
+                    text: "CATEGORY_ANSWER_PART".into(),
+                    more: Vec::new(),
+                    open: false,
+                }],
+                "{version}"
+            );
+        }
+    }
+
     #[test]
     fn replies_follow_the_turn_a_request_started() {
         use serde_json::json;
@@ -2299,7 +2772,15 @@ mod tests {
             open,
         };
         let mut offsets = ReplyOffsets::default();
-        let got = replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
+        let got = replies(
+            &path,
+            &tags,
+            "[d ",
+            false,
+            &mut offsets,
+            &AnswerBounds::default(),
+        )
+        .unwrap();
         assert_eq!(
             got[0],
             Reply::Joined,
@@ -2314,7 +2795,15 @@ mod tests {
         assert_eq!(got[3], Reply::Pending);
         assert_eq!(got[4], Reply::Pending);
         assert_eq!(got[5], Reply::NotFound);
-        let got = replies(&path, &tags, "[d ", true, &mut offsets).unwrap();
+        let got = replies(
+            &path,
+            &tags,
+            "[d ",
+            true,
+            &mut offsets,
+            &AnswerBounds::default(),
+        )
+        .unwrap();
         assert_eq!(got[2], Reply::Joined, "a later batch entered its turn");
         assert_eq!(got[3], Reply::Joined, "a later request in the same batch");
         assert_eq!(got[4], answer("done", true));
@@ -2349,7 +2838,15 @@ mod tests {
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         let tags = vec!["[d i]".to_string(), "[d j]".to_string()];
-        let got = replies(&path, &tags, "[d ", true, &mut ReplyOffsets::default()).unwrap();
+        let got = replies(
+            &path,
+            &tags,
+            "[d ",
+            true,
+            &mut ReplyOffsets::default(),
+            &AnswerBounds::default(),
+        )
+        .unwrap();
         assert_eq!(
             got,
             [
@@ -2399,7 +2896,15 @@ mod tests {
         let tags = ["[d old]".into()];
         let mut offsets = ReplyOffsets::default();
         assert_eq!(
-            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                true,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             vec![Reply::Answer {
                 text: "the answer".into(),
                 more: Vec::new(),
@@ -2430,6 +2935,7 @@ mod tests {
                 "[d ",
                 false,
                 &mut cold,
+                &AnswerBounds::default(),
             )
             .unwrap(),
             vec![
@@ -2470,7 +2976,15 @@ mod tests {
         let tags = ["[d queued]".into()];
         let mut offsets = ReplyOffsets::default();
         assert_eq!(
-            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                true,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             vec![Reply::NotFound]
         );
         assert!(
@@ -2486,7 +3000,15 @@ mod tests {
         .unwrap();
         file.flush().unwrap();
         assert_eq!(
-            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                true,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             vec![Reply::NotFound]
         );
         file.write_all(b"ued] request\"}}\n").unwrap();
@@ -2497,7 +3019,15 @@ mod tests {
         .unwrap();
         file.flush().unwrap();
         assert_eq!(
-            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                true,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             vec![Reply::Answer {
                 text: "new answer".into(),
                 more: Vec::new(),
@@ -2536,7 +3066,14 @@ mod tests {
         let entries =
             finish_messages(&mut reader, start, tail, &tags, &mut offsets, expired).unwrap();
         assert_eq!(
-            replies_from_entries(&entries, &tags, "[d ", true, &mut offsets),
+            replies_from_entries(
+                &entries,
+                &tags,
+                "[d ",
+                true,
+                &mut offsets,
+                &AnswerBounds::default()
+            ),
             vec![
                 Reply::Pending,
                 Reply::Answer {
@@ -2584,7 +3121,15 @@ mod tests {
         let mut offsets = ReplyOffsets::default();
         fs::write(&path, format!("{header}{user}")).unwrap();
         assert_eq!(
-            replies(&path, &tags, "[d ", false, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                false,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             vec![Reply::Pending]
         );
         assert_eq!(
@@ -2601,7 +3146,15 @@ mod tests {
             "truncation invalidates the offsets"
         );
         assert_eq!(entries[0].offset, 0);
-        replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            false,
+            &mut offsets,
+            &AnswerBounds::default(),
+        )
+        .unwrap();
         let identity = offsets.identity;
 
         let replacement = dir.join("replacement.jsonl");
@@ -2616,10 +3169,26 @@ mod tests {
             "replacement invalidates the offsets"
         );
         assert_eq!(entries[0].offset, header.len() as u64);
-        replies(&path, &tags, "[d ", false, &mut offsets).unwrap();
+        replies(
+            &path,
+            &tags,
+            "[d ",
+            false,
+            &mut offsets,
+            &AnswerBounds::default(),
+        )
+        .unwrap();
         assert_eq!(offsets.tags.len(), 1);
         assert_eq!(
-            replies(&path, &[], "[d ", false, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &[],
+                "[d ",
+                false,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             Vec::<Reply>::new()
         );
         assert!(offsets.tags.is_empty(), "unrequested tags are not retained");
@@ -2640,6 +3209,7 @@ mod tests {
                 "[d ",
                 true,
                 &mut ReplyOffsets::default(),
+                &AnswerBounds::default()
             ),
             Err(TranscriptError::TooLarge)
         );
@@ -2705,9 +3275,16 @@ mod tests {
         let mut offsets = ReplyOffsets::default();
         let mut read = |lines: &[String], settled| {
             std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-            replies(&path, &["[d a]".to_string()], "[d ", settled, &mut offsets)
-                .unwrap()
-                .remove(0)
+            replies(
+                &path,
+                &["[d a]".to_string()],
+                "[d ",
+                settled,
+                &mut offsets,
+                &AnswerBounds::default(),
+            )
+            .unwrap()
+            .remove(0)
         };
         let reply = |more: &[&str], open| Reply::Answer {
             text: "started the backup".into(),
@@ -2766,7 +3343,15 @@ mod tests {
         };
         let mut offsets = ReplyOffsets::default();
         assert_eq!(
-            replies(&path, &tags, "[d ", true, &mut offsets).unwrap(),
+            replies(
+                &path,
+                &tags,
+                "[d ",
+                true,
+                &mut offsets,
+                &AnswerBounds::default()
+            )
+            .unwrap(),
             vec![
                 Reply::Tool,
                 answer("answer b", false),

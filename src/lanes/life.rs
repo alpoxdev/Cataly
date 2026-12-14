@@ -61,6 +61,7 @@ pub(super) struct Turn {
     pub(super) after: i64,
     pub(super) until: i64,
     pub(super) words: String,
+    pub(super) assistant: Option<crate::host::AssistantMessage>,
 }
 
 /// A lane's turns as its watch follows them. A turn runs from the previous turn end the session
@@ -74,7 +75,7 @@ struct Spoken {
     /// Whether the watch saw the running turn start; a turn it did not see is not followed.
     following: bool,
     /// The followed turn's last words so far.
-    words: Option<String>,
+    words: Option<(String, Option<crate::host::AssistantMessage>)>,
 }
 
 impl Spoken {
@@ -95,10 +96,13 @@ impl Spoken {
                 return None;
             }
             // A message with no text (only tool calls) leaves the last words as they were.
-            SessionEvent::Message { role, text, .. }
-                if self.following && role == "assistant" && !text.trim().is_empty() =>
-            {
-                self.words = Some(text.clone());
+            SessionEvent::Message {
+                role,
+                text,
+                assistant,
+                ..
+            } if self.following && role == "assistant" && !text.trim().is_empty() => {
+                self.words = Some((text.clone(), assistant.clone()));
                 return None;
             }
             SessionEvent::TurnEnded { at_ms, .. } => {
@@ -116,10 +120,12 @@ impl Spoken {
         let after = self.since;
         self.since = until.max(after);
         self.following = false;
+        let (words, assistant) = self.words.take()?;
         Some(Turn {
             after,
             until,
-            words: self.words.take()?,
+            words,
+            assistant,
         })
     }
 }
@@ -794,6 +800,8 @@ impl<R: Runtime> Lanes<R> {
                     }
                     self.flush_inbox(&key, &session, false).await;
                     self.nudge.notify_one();
+                    // Let the relay see the idle session even if its category changed mid-turn.
+                    self.answered.notify_one();
                 }
                 SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
                     self.dialogs_changed();
@@ -880,6 +888,7 @@ mod tests {
             role: role.into(),
             text: text.into(),
             truncated: false,
+            assistant: None,
         }
     }
 

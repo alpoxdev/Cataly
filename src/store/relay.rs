@@ -448,6 +448,8 @@ const POSITION_COLUMNS: &str = "room, position, parent, held";
 const QUEUE_COLUMNS: &str = "room, message, seq, parent, position_at, raw, created_ms";
 const HANDOFF_COLUMNS: &str =
     "room, message, seq, target, request_id, digest, state, answer, created_ms";
+const OPEN_ANSWER: &str = "h.answer IN ('waiting', 'posting') AND \
+    (h.state IN ('handed', 'delivered') OR (h.state = 'in_doubt' AND h.answer = 'posting'))";
 
 fn position_from_row(r: &Row<'_>) -> rusqlite::Result<PositionRow> {
     Ok(PositionRow {
@@ -1298,16 +1300,15 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     let old = now - KEEP_MS;
-    // A lane answers in its own thread, so its hand-off stays 'waiting'. A live watch keeps
-    // the hand-off: a timer stores the whole reference, a promise the route in its anchor.
+    // Ordinary thread hand-offs stay 'waiting'. Every 'posting' hand-off, including
+    // a category reply, still owns an outbox that must be resumed.
     tx.execute(
         "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
          CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
          json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
          json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3)) \
          DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-         AND (h.target <> ?4 OR h.answer NOT IN ('waiting', 'posting')) \
-         AND (h.target <> ?6 OR h.answer <> 'posting') \
+         AND h.answer <> 'posting' AND (h.target <> ?4 OR h.answer <> 'waiting') \
          AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
@@ -1321,8 +1322,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             super::coord::TIMER,
             super::coord::PROMISE,
             inbox::LEAD,
-            RESTART_RESULT_SUFFIX,
-            SUPERKIT_TARGET
+            RESTART_RESULT_SUFFIX
         ],
     )?;
     // A surviving hand-off needs the answer's route and every follow-up's deduplication key.
@@ -1337,6 +1337,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
         [old],
     )?;
     super::promise::maintain(tx, old)?;
+    lead::prune_answer_bounds(tx)?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
     tx.execute(
         &format!(
@@ -1587,12 +1588,54 @@ impl Reads {
     /// only while an answer the lead gave to it is being posted.
     pub(crate) fn answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target = ?2 \
-             AND answer IN ('waiting', 'posting') \
-             AND (state IN ('handed', 'delivered') OR (state = 'in_doubt' AND answer = 'posting')) \
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND target = ?2 AND {OPEN_ANSWER} \
              ORDER BY created_ms, seq"
         ))?;
         stmt.query_map(params![relay, inbox::LEAD], handoff_from_row)?
+            .collect()
+    }
+
+    /// An external reply can have finished posting before the lane watch sees the turn end.
+    /// Keep completed hand-offs from this turn, not every reply retained for a week.
+    pub(crate) fn has_external_handoff(
+        &self,
+        relay: &str,
+        target: &str,
+        own: Option<&str>,
+        after: i64,
+    ) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoffs WHERE relay = ?1 AND target = ?2 \
+             AND room IS NOT ?3 AND (answer IN ('waiting', 'posting') OR updated_ms >= ?4))",
+            params![relay, target, own, after],
+            |r| r.get(0),
+        )
+    }
+
+    /// Read all category requests together. A stored reply can outlive the work session;
+    /// an ordinary thread hand-off stays `waiting` but is not a category request.
+    pub(crate) fn work_answers_open(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs h WHERE relay = ?1 AND {OPEN_ANSWER} \
+             AND target NOT IN (?2, ?3) AND (answer = 'posting' OR EXISTS (\
+                 SELECT 1 FROM lanes l WHERE l.key = h.target AND l.thread IS NOT (?1 || ':' || h.room))) \
+             ORDER BY created_ms, seq"
+        ))?;
+        stmt.query_map(
+            params![relay, inbox::LEAD, SUPERKIT_TARGET],
+            handoff_from_row,
+        )?
+        .collect()
+    }
+
+    /// The answers being posted, of every answerer, oldest request first.
+    pub(crate) fn answers_posting(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {HANDOFF_COLUMNS} FROM handoffs WHERE relay = ?1 AND target <> ?2 \
+             AND answer = 'posting' AND state IN ('handed', 'delivered', 'in_doubt') \
+             ORDER BY created_ms, seq"
+        ))?;
+        stmt.query_map(params![relay, SUPERKIT_TARGET], handoff_from_row)?
             .collect()
     }
 
