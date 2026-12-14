@@ -274,7 +274,6 @@ version = "0.2.19"
 dependencies = [
  "atomicwrites",
  "audiopus",
- "audiopus_sys",
  "cataly-voice",
  "futures-util",
  "hol-cigar-windows-ipc",

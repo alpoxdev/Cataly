@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Default Rust tests no longer build the voice codecs and WebRTC stack. The voice tests still
+  build both with `--features voice`.
 - The Discord Models menu adds suggestions and thinking levels from the selected
   headless OMP session. Settings also accept `persistent` for OMP versions that support it.
 - Status reports the digest of the settings actually applied, even if the file has
