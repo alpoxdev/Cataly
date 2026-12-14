@@ -2,9 +2,20 @@
 
 ## Unreleased
 
+## 0.2.20 (2026-12-14)
+
 - CI checks documentation links, release notes, scripts, workflow permissions and dependency
   sources in the existing build jobs. Pull requests use the base branch's provenance policy.
   Issue forms guide bug reports and feature requests.
+- Default Rust tests no longer build the voice codecs and WebRTC stack. The voice tests still
+  build both with `--features voice`.
+- A SQLite rollback stops the whole write batch. Job status reads use a single snapshot,
+  and event cleanup checks retained output paths without scanning every run for each file.
+- Windows home backups accept local drive paths written as `file://C:/path`.
+- Replies leave oversized tables alone without padding every row first.
+- `answer` rejects a malformed `room` before posting. If the messenger refuses a valid
+  destination or closes it during the call, the result says why and which parts moved
+  to the request's room.
 - The Discord Models menu adds suggestions and thinking levels from the selected
   headless OMP session. Settings also accept `persistent` for OMP versions that support it.
 - Set `work_threads = "work"` or `"cataly"` in `[cataly.categories.<id>]` to choose who

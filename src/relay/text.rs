@@ -2,6 +2,7 @@
 //! most a given number of UTF-16 units with code-block repair, pipe-table rendering into aligned
 //! monospace blocks, markdown as Telegram HTML (TELE req. 30, 33), and the outgoing text checks.
 
+#[cfg(test)]
 use std::fmt::Write as _;
 
 use unicode_width::UnicodeWidthStr;
@@ -645,26 +646,31 @@ fn render(rows: &[Vec<String>], aligns: &[Align]) -> Option<String> {
             *w = (*w).max(c.width());
         }
     }
-    let line = |cells: Vec<String>| cells.join(" | ").trim_end().to_string();
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    for (n, row) in rows.iter().enumerate() {
-        lines.push(line(
-            row.iter()
-                .zip(&widths)
-                .zip(aligns)
-                .map(|((c, w), a)| pad(c, *w, *a))
-                .collect(),
-        ));
-        if n == 0 {
-            lines.push(line(widths.iter().map(|w| "-".repeat(*w)).collect()));
-        }
-    }
-    if lines.iter().any(|l| l.width() > TABLE_WIDTH_MAX) {
+    // The all-ASCII separator spans every column, even if a data row trims its last cell.
+    // Reject it before a single wide cell multiplies into padding on every other row.
+    if widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1) > TABLE_WIDTH_MAX {
         return None;
     }
     let mut out = String::from("```\n");
-    for l in &lines {
-        let _ = writeln!(out, "{l}");
+    for (n, row) in rows.iter().enumerate() {
+        let line = row
+            .iter()
+            .zip(&widths)
+            .zip(aligns)
+            .map(|((c, w), a)| pad(c, *w, *a))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let line = line.trim_end();
+        if line.width() > TABLE_WIDTH_MAX {
+            return None;
+        }
+        out.push_str(line);
+        out.push('\n');
+        if n == 0 {
+            let rule = widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>();
+            out.push_str(&rule.join(" | "));
+            out.push('\n');
+        }
     }
     out.push_str("```");
     Some(out)
@@ -674,43 +680,39 @@ fn render(rows: &[Vec<String>], aligns: &[Align]) -> Option<String> {
 /// an ambiguous row or a row over 80 columns is left as it is; a message with an unbalanced fence,
 /// or one over 64 KiB after rendering, is left whole. Applying it to its own output changes nothing.
 pub(crate) fn render_tables(text: &str) -> String {
-    if scan(text).runs % 2 == 1 {
+    // Reject an unclosed block before trying overlapping table candidates.
+    if !text.contains('|') || (text.contains("```") && scan(text).open) {
         return text.to_string();
     }
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out = String::with_capacity(text.len().min(RENDERED_MAX));
     let mut in_block = false;
     let mut i = 0;
-    let mut changed = false;
     while let Some(line) = lines.get(i) {
-        let bytes = line.as_bytes();
-        let toggles = bytes
-            .windows(3)
-            .enumerate()
-            .filter(|(at, window)| {
-                *window == b"```" && (*at == 0 || bytes.get(*at - 1) != Some(&b'`'))
-            })
+        if i > 0 {
+            out.push('\n');
+        }
+        let toggles = line
+            .as_bytes()
+            .split(|b| *b != b'`')
+            .filter(|run| run.len() >= 3)
             .count();
-        if in_block || toggles > 0 {
+        if !in_block
+            && toggles == 0
+            && let Some((table, span)) = table_at(&lines, i)
+        {
+            out.push_str(&table);
+            i += span;
+        } else {
             in_block ^= toggles % 2 == 1;
-            out.push((*line).to_string());
+            out.push_str(line);
             i += 1;
-            continue;
         }
-        if let Some(rendered) = table_at(&lines, i) {
-            out.push(rendered.0);
-            i += rendered.1;
-            changed = true;
-            continue;
+        if out.len() > RENDERED_MAX {
+            return text.to_string();
         }
-        out.push((*line).to_string());
-        i += 1;
     }
-    let result = out.join("\n");
-    if !changed || result.len() > RENDERED_MAX {
-        return text.to_string();
-    }
-    result
+    out
 }
 
 /// A table starting at line `i`: its rendering and how many lines it spans.

@@ -40,6 +40,7 @@ struct State {
     hang: bool,
     /// The next `chat.postMessage` calls answered 429 asking for more than the client waits.
     limited: u32,
+    post_error: Option<String>,
     history_hold: Option<watch::Receiver<bool>>,
     /// Channel -> (Slack error, remaining failures); None keeps failing until changed.
     read_errors: HashMap<String, (String, Option<usize>)>,
@@ -147,6 +148,10 @@ impl FakeSlack {
     /// Answers the next `n` `chat.postMessage` calls with a 429 beyond the client's retry budget.
     pub fn limit_posts(&self, n: u32) {
         self.state.lock().unwrap().limited = n;
+    }
+
+    pub fn fail_next_post(&self, error: &str) {
+        self.state.lock().unwrap().post_error = Some(error.into());
     }
 
     /// Holds `conversations.history` responses, including retries, until explicitly released.
@@ -434,6 +439,9 @@ async fn answer(
         }
         "chat.postMessage" if take_limit(&state) => limited(),
         "chat.postMessage" => {
+            if let Some(error) = state.lock().unwrap().post_error.take() {
+                return Ok(reply(200, &json!({"ok": false, "error": error})));
+            }
             let channel = body["channel"].as_str().unwrap_or("").to_string();
             let ts = {
                 let mut s = state.lock().unwrap();

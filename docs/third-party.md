@@ -59,9 +59,9 @@ none of them. All are used unmodified from crates.io.
 | aws-lc-rs, aws-lc-sys | 1.19.0, 0.47.0 | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and OR-choices including MIT-0 | https://crates.io/crates/aws-lc-rs (https://github.com/aws/aws-lc-rs) | transitive through str0m -> dimpl: AWS-LC (C) built at compile time. Every licence in its expression is on the allow list. |
 | chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | https://crates.io/crates/chacha20poly1305 | `alloc`, defaults off: Discord's `aead_xchacha20_poly1305_rtpsize` transport mode, the fallback when a voice server offers no AES-GCM (AES-256-GCM comes from ring) |
 
-The voice tests (`tests/voice_hub.rs`, `crates/voice/tests/transports.rs`) also use audiopus,
-audiopus_sys and str0m as dev-dependencies of `cataly` for the fake realtime and Discord voice
-servers; dev-dependencies never enter a release build.
+The fake servers in `tests/voice_hub.rs` use the same audiopus and str0m dependencies as
+`cataly-voice`. The hub enables both through `voice` so default tests build neither.
+`cataly-voice` selects static linking for audiopus_sys.
 
 ## Dev-dependencies
 

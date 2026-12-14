@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use super::Hub;
 use crate::host::bridge::{Answer, Caller, Outcome};
 use crate::params as p;
+use crate::relay::{discord::Snowflake, slack, telegram};
 use crate::store::relay::{RelayDone, RelayWrite};
-use crate::sys::now_ms;
+use crate::sys::{now_ms, secrets};
 
 /// The op that reads back one of Cataly's own tool calls by its tool call ID.
 pub(crate) const CALL_RESULT: &str = "call.result";
@@ -25,8 +26,9 @@ const TIMEOUT_MS: u64 = 60_000;
 const RESULT_WAIT: Duration = Duration::from_secs(50);
 
 const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (message: the owner message as \
-    <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
-    opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
+    <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: Discord channel or thread ID \
+    without the discord: prefix, or Telegram chat[:topic]; omit on Slack; attach?: 1 to 10 files, 24 MiB together, \
+    from your working directory or an open work session's, \
     named by path or by a report-file reference from a held report; posted after the text as Discord attachments, \
     only on Discord and only when message is the owner's own words; \
     id?: only the ID a timer.fired or promise.due event names for that message, so each occurrence's \
@@ -378,6 +380,67 @@ const ANSWER_MAX: usize = 100_000;
 /// [`crate::relay::intake::ANSWER_WAIT`]) with room to spare.
 const ANSWER_TIMEOUT_MS: u64 = 150_000;
 
+/// An explicit answer destination is local to the cited relay. A malformed one must not
+/// reach the outbox, where a refusal could send the answer back to the request's room.
+fn answer_room<'a>(
+    input: &'a Value,
+    relay: &str,
+    request: &str,
+) -> Result<Option<&'a str>, String> {
+    let Some(raw) = p::ROOM.raw(input).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let room = p::ROOM.text(input).unwrap_or_default();
+    let expected = match relay {
+        "discord" if Snowflake::parse(room).is_none() => {
+            "a decimal Discord channel or thread ID without the discord: prefix"
+        }
+        "telegram"
+            if telegram::room_of(room).is_none_or(|(chat, topic)| {
+                !crate::config::relays::valid_telegram_id(chat) || topic.is_some_and(|n| n <= 0)
+            }) =>
+        {
+            "a Telegram <chat> or <chat>:<topic> with 0 < |chat| < 2^53 and a positive topic"
+        }
+        "slack" if room != request || slack::room_of(room).is_none() => {
+            "the original Slack channel or channel:thread timestamp; omit room to answer in place"
+        }
+        _ => return Ok(Some(room)),
+    };
+    // Echo short ID-like mistakes (including a relay prefix), never arbitrary input such
+    // as a pasted webhook URL. The bridge keeps errors for call.result too.
+    let given = match raw {
+        Value::String(_) if looks_like_room(room) => format!("{:?}", secrets::mask_all(room)),
+        Value::String(_) => secrets::MASK.into(),
+        _ => "a non-string value".into(),
+    };
+    Err(format!(
+        "room: got {given}; expected {expected}; nothing posted"
+    ))
+}
+
+/// This only controls what we quote, not which destinations we accept.
+fn looks_like_room(room: &str) -> bool {
+    let id = room
+        .strip_prefix("discord:")
+        .or_else(|| room.strip_prefix("telegram:"))
+        .or_else(|| room.strip_prefix("slack:"))
+        .unwrap_or(room);
+    if id.len() <= 24
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || b":+-".contains(&c))
+    {
+        return true;
+    }
+    slack::room_of(id).is_some()
+        || id.split_once(':').is_some_and(|(channel, ts)| {
+            crate::config::relays::slack_channel(channel)
+                && ts.len() < 8
+                && ts.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.')
+        })
+}
+
 /// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21), with the
 /// files it names (EVR req. 67-68): files leave this machine only on the owner's word, so the
 /// message answered must be his own.
@@ -387,10 +450,10 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
         "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
     )?;
-    let mut to = p::ROOM.text(input);
-    if restart_result && to.is_some() {
+    if restart_result && p::ROOM.raw(input).is_some_and(|v| !v.is_null()) {
         return Err("the restart result uses the acknowledgment's destination: omit room".into());
     }
+    let mut to = answer_room(input, relay, room)?;
     let occurrence = p::ID.text(input);
     // An id given at all is checked: a blank one makes no plain answer.
     let id_given = p::ID.raw(input).is_some_and(|id| !id.is_null());

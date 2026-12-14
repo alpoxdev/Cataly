@@ -10,7 +10,7 @@
 # target's graph is read by name, whatever the host is, so any machine counts what CI counts. A
 # count must equal its line exactly: one above means a new dependency, one below a ceiling left
 # too high for the next pull request to fill unnoticed. A missing line or a cargo failure fails
-# too.
+# too. Separately check that default tests do not build the voice stack through dev-dependencies.
 #
 # Needs cargo and awk; reads only the locked graph (`cargo tree --locked`).
 set -eu
@@ -62,5 +62,11 @@ for t in linux-x64:x86_64-unknown-linux-gnu linux-arm64:aarch64-unknown-linux-gn
 	windows-x64:x86_64-pc-windows-msvc; do
 	check default "${t%%:*}" "${t#*:}"
 	check voice "${t%%:*}" "${t#*:}" --features voice
+	if ! cargo tree --locked --quiet --manifest-path "$root/Cargo.toml" --target "${t#*:}" \
+		-e normal,build,dev --prefix none >"$tmp"; then
+		error "cargo tree failed for default tests on ${t%%:*}"
+	elif grep -E '^(cataly-voice|audiopus|audiopus_sys|str0m|davey) ' "$tmp"; then
+		error "default tests on ${t%%:*} pull in voice dependencies; gate them behind the voice feature"
+	fi
 done
 [ -z "$failed" ]

@@ -5984,6 +5984,136 @@ fn tool_answers_mask_secrets_before_they_are_stored() {
     assert!(hub.stop().success());
 }
 
+/// A room copied from a qualified thread reference must not send the answer into the channel.
+#[test]
+fn an_invalid_answer_room_leaves_the_request_unanswered() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_tool_lead(&hub, &fake, 1_581_654_786_778_996_777, "answer elsewhere");
+    fake.channel(&source, 0, None);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let call = |room: &str| {
+        json!({"op": "answer", "message": format!("discord:{CH}/{source}"),
+            "text": "in the thread", "room": room})
+    };
+    for room in [
+        "discord:1581654786778996777",
+        "0",
+        "01",
+        "+1",
+        "18446744073709551616",
+    ] {
+        let (said, error) = lead.tool(&call(room));
+        assert!(
+            error
+                && said.contains(room)
+                && said.contains("decimal")
+                && said.contains("nothing posted"),
+            "{said}; channel posts: {:?}",
+            contents(&fake, CH)
+        );
+    }
+    let token = format!("ghp_{}", "aB12".repeat(9));
+    let bad = call(&format!(
+        "https://example.invalid/?token=private-value\n{token}\n{}",
+        "x".repeat(500)
+    ));
+    let (said, error) = lead.tool_as("bad-room", &bad);
+    assert!(error && said.contains("[masked]") && !said.contains(&token));
+    assert!(!said.contains("private-value"));
+    assert!(!said.contains('\n') && said.len() < 400);
+    assert_eq!(
+        lead.tool(&json!({"op":"call.result", "call":"bad-room"})),
+        (said, error)
+    );
+    for invalid in [
+        json!("  "),
+        json!(73_184_625),
+        json!({"key":token}),
+        json!("A1z9H+".repeat(6)),
+        json!("https://example.invalid/services/team/bot/private-value"),
+    ] {
+        let mut input = call(&source);
+        input["room"] = invalid;
+        let (said, error) = lead.tool(&input);
+        assert!(error && said.contains("decimal") && !said.contains(&token));
+        assert!(!said.contains("73184625") && !said.contains("private-value"));
+        assert!(!said.contains("A1z9H+"));
+    }
+    assert_eq!(handoff_answer(&hub, &source), "waiting");
+    assert_eq!(fake.bot_messages(CH), Vec::<Value>::new());
+    assert_eq!(fake.bot_messages(&source), Vec::<Value>::new());
+    let (said, error) = lead.tool(&call(&source));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    assert_eq!(contents(&fake, &source), ["in the thread"]);
+    assert_eq!(fake.bot_messages(CH), Vec::<Value>::new());
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn discord_answer_room_reports_refusal_or_closure_only_when_moved() {
+    const ROOM: &str = "600000000000000082";
+    let fake = FakeDiscord::start();
+    fake.channel(ROOM, 0, None);
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    for (status, reason) in [
+        (400, "refused the answer (HTTP 400, Discord error 50035)"),
+        (403, "closed (HTTP 403, Discord error 50001)"),
+        (404, "closed (HTTP 404, Discord error 10003)"),
+    ] {
+        let id = 800_000_000_000_000_000 + u64::from(status);
+        let source = ask_tool_lead(&hub, &fake, id, "post elsewhere");
+        let message = format!("discord:{CH}/{source}");
+        fake.script_in(ROOM, &[status]);
+        let input = json!({"op":"answer", "message":message, "room":ROOM, "text":reason});
+        let (said, error) = lead.tool_as(&source, &input);
+        assert!(
+            !error && said.contains(&format!("room {ROOM} {reason}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("as a reply in the request's room {CH}")),
+            "{said}"
+        );
+        assert_eq!(lead.tool_as(&source, &input), (said, error));
+        let posted = fake.bot_messages(CH);
+        let replies: Vec<_> = posted.iter().filter(|p| p["content"] == reason).collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["message_reference"]["message_id"], source);
+        assert_eq!(fake.bot_messages(ROOM), Vec::<Value>::new());
+    }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_refused_answer_room_does_not_imply_a_successful_reply() {
+    const ROOM: &str = "600000000000000083";
+    let fake = FakeDiscord::start();
+    fake.channel(ROOM, 0, None);
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_411, "try elsewhere");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    fake.script_in(ROOM, &[404]);
+    fake.script_in(CH, &[400; 64]);
+    let (said, error) = lead.tool(&json!({
+        "op":"answer", "message":format!("discord:{CH}/{source}"), "room":ROOM, "text":"try"
+    }));
+    assert!(!error && said.contains("retried by itself"), "{said}");
+    assert!(
+        said.contains(&format!("room {ROOM} closed")) && !said.contains("posted"),
+        "{said}"
+    );
+    assert_eq!(fake.bot_messages(CH), Vec::<Value>::new());
+    assert!(hub.stop().success());
+}
+
 /// The same `answer` again (as after the bridge gave up waiting) posts nothing new and says so.
 #[test]
 fn a_repeated_answer_is_posted_once() {
@@ -6171,6 +6301,10 @@ fn a_follow_up_refused_by_a_closed_thread_goes_to_the_channel() {
     let (said, error) =
         lead.tool(&json!({ "op": "answer", "message": message, "text": "after it closed" }));
     assert!(!error && said.contains("follow-up"), "{said}");
+    assert!(
+        said.contains(&format!("room {thread} closed (HTTP 403")),
+        "{said}"
+    );
     assert_eq!(fake.bot_messages(&thread).len(), 1);
     let moved = fake.bot_messages(CH);
     assert_eq!(moved.len(), 1, "{moved:?}");
@@ -6202,6 +6336,16 @@ fn a_follow_up_moved_from_a_closed_thread_is_repeated_naming_the_channel() {
     let (said, error) = lead.tool(&in_thread);
     assert!(
         !error && said.contains("follow-up") && said.contains("posted (2 part(s))"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "room {thread} closed (HTTP 403, Discord error 50001)"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("from part 2") && said.contains(&format!("request's room {CH}")),
         "{said}"
     );
     assert_eq!(fake.bot_messages(&thread).len(), 2);

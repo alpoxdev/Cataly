@@ -101,7 +101,10 @@ fn run(
         }
         let started = Instant::now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let finishers: Vec<Finisher> = batch.drain(..).map(|req| execute(&tx, req)).collect();
+        let finishers = batch
+            .drain(..)
+            .map(|req| execute(&tx, req))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let committed = tx.commit().map_err(StoreError::from);
         latency.record(started.elapsed());
         let failure = committed.as_ref().err();
@@ -113,7 +116,7 @@ fn run(
     Ok(())
 }
 
-fn execute(tx: &Transaction<'_>, req: Request) -> Finisher {
+fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
     match req {
         Request::Host(write, r) => step(tx, r, |t| {
             super::host::write(t, &write, crate::sys::now_ms())
@@ -222,24 +225,33 @@ fn step<T: Send + 'static>(
     tx: &Transaction<'_>,
     reply: Reply<T>,
     f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
-) -> Finisher {
-    let result = tx
-        .execute_batch("SAVEPOINT request")
-        .and_then(|()| match f(tx) {
-            Ok(value) => tx.execute_batch("RELEASE request").map(|()| value),
-            Err(e) => {
-                let _ = tx.execute_batch("ROLLBACK TO request; RELEASE request");
-                Err(e)
-            }
-        });
-    Box::new(move |commit_error| {
+) -> rusqlite::Result<Finisher> {
+    tx.execute_batch("SAVEPOINT request")?;
+    let result = match f(tx) {
+        // SQLite can roll back the entire batch. The next SAVEPOINT would then
+        // start a new transaction and RELEASE would commit it on its own.
+        Err(error) if tx.is_autocommit() => return Err(error),
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO request")?;
+            Err(error)
+        }
+        ok => ok,
+    };
+    tx.execute_batch("RELEASE request")?;
+    Ok(Box::new(move |commit_error| {
         let answer = match (result, commit_error) {
             (Err(e), _) => Err(StoreError::from(e)),
             (Ok(_), Some(e)) => Err(e.clone()),
             (Ok(value), None) => Ok(value),
         };
-        let _ = reply.send(answer);
-    })
+        // A queued relay write may have no waiter. Only an unobserved failure needs reporting.
+        if let Err(Err(error)) = reply.send(answer) {
+            crate::log::warn(
+                "store write failed after its caller left",
+                &[("error", &error)],
+            );
+        }
+    }))
 }
 
 pub(super) fn append_events(
@@ -469,23 +481,19 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
     // kept run still names it; that run's own pruning removes it.
     let pruned =
         "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
-    let mut files = Vec::new();
-    {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT body_path {pruned} AND body_path IS NOT NULL AND NOT EXISTS \
-             (SELECT 1 FROM job_runs WHERE stdout_path = body_path OR stderr_path = body_path)"
-        ))?;
-        let rows = stmt.query_map(params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN], |r| {
-            r.get::<_, String>(0)
-        })?;
-        for row in rows {
-            files.push(row?);
-        }
-    }
-    tx.execute(
-        &format!("DELETE {pruned}"),
-        params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN],
-    )?;
+    // Scan each run path column once, not once per event. Only matches enter NOT IN:
+    // this bounds the set by the candidates and keeps NULL output paths out of it.
+    let cutoff = (now - EVENT_KEEP_MS, EVENT_KEEP_MIN);
+    let mut files = tx
+        .prepare(&format!(
+            "WITH candidates(path) AS MATERIALIZED (SELECT body_path {pruned} AND body_path IS NOT NULL) \
+             SELECT path FROM candidates WHERE path NOT IN ( \
+                 SELECT stdout_path FROM job_runs WHERE stdout_path IN candidates \
+                 UNION ALL SELECT stderr_path FROM job_runs WHERE stderr_path IN candidates)"
+        ))?
+        .query_map(cutoff, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.execute(&format!("DELETE {pruned}"), cutoff)?;
     let old = "FROM job_runs AS r WHERE r.state IN ('applied', 'broken') AND r.started_ms < ?1 \
                AND r.id < (SELECT MAX(id) FROM job_runs WHERE job = r.job)";
     {
@@ -507,4 +515,45 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
     }
     tx.execute(&format!("DELETE {old}"), [now - RUN_KEEP_MS])?;
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rolled_back_batch_cannot_commit_its_tail() {
+        let dir = crate::sys::fs::tests::scratch("writer-rollback");
+        let path = dir.join("cataly.db");
+        let mut db = Connection::open(&path).unwrap();
+        crate::store::schema::migrate(&mut db, &dir.join("backup")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER abort_batch BEFORE INSERT ON events WHEN NEW.job = 'bad' \
+             BEGIN SELECT RAISE(ROLLBACK, 'batch lost'); END;",
+        )
+        .unwrap();
+
+        // Queue before starting the writer so all three requests share the transaction.
+        let (tx, rx) = mpsc::channel(3);
+        let mut replies = Vec::new();
+        for job in ["first", "bad", "last"] {
+            let (reply, answer) = oneshot::channel();
+            let apply = Apply {
+                events: vec![crate::store::tests::event(job, "run.done", &[])],
+                ..Apply::default()
+            };
+            tx.blocking_send(Request::Apply(apply, reply)).unwrap();
+            replies.push(answer);
+        }
+        drop(tx);
+        assert!(run(db, rx, &Latency::default()).is_err());
+        for answer in replies {
+            assert!(!matches!(answer.blocking_recv(), Ok(Ok(_))));
+        }
+        let db = Connection::open(path).unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }

@@ -7,6 +7,10 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 
+[workspace.dependencies]
+audiopus = { version = "0.3.0-rc.0", default-features = false, features = ["coder"] }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -24,7 +28,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.19"
+version = "0.2.20"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -43,10 +47,14 @@ workspace = true
 
 [features]
 # Voice calls (DESIGN 5.2, 10.1): libopus, DAVE/MLS and WebRTC link only into builds with it.
-voice = ["dep:cataly-voice"]
+voice = ["dep:cataly-voice", "dep:audiopus", "dep:str0m"]
 
 [dependencies]
 cataly-voice = { path = "crates/voice", optional = true }
+# The fake servers in tests/voice_hub.rs need these only with voice. Cargo builds
+# unconditional dev-dependencies even when the test file is gated out.
+audiopus = { workspace = true, optional = true }
+str0m = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.12", default-features = false, features = ["client", "http1"] }
@@ -96,11 +104,6 @@ process-wrap = { version = "11.1.0", default-features = false, features = ["toki
 # Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
 hyper = { version = "1.12", default-features = false, features = ["server", "http1"] }
-# The fake realtime and Discord voice servers of the hub's voice tests (crates the voice build
-# already links; dev-only, never in the product).
-audiopus = { version = "0.3.0-rc.0", default-features = false, features = ["coder"] }
-audiopus_sys = { version = "0.2.2", default-features = false, features = ["static"] }
-str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The setup tests run `cataly setup` under a pseudo-terminal, as the owner does (the product's own
