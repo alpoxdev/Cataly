@@ -140,11 +140,15 @@ fn clean(text: &str) -> String {
     one_line(text.trim(), EXCERPT)
 }
 
-/// Links are shown only when they are https and contain no spaces.
-fn link(url: Option<&str>) -> String {
-    url.filter(|u| u.starts_with("https://") && !u.contains(char::is_whitespace))
+/// Discovery and feedback show only HTTPS links without spaces or invisible controls.
+pub(super) fn link(url: Option<&str>) -> &str {
+    url.map(str::trim)
+        .filter(|u| {
+            u.starts_with("https://")
+                && !u.contains(char::is_whitespace)
+                && !u.contains(crate::jobs::event::blanked)
+        })
         .unwrap_or("-")
-        .to_string()
 }
 
 pub(super) struct Gh<'t, 'a> {
