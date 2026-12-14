@@ -1,4 +1,10 @@
-name: release
+name: Release
+
+run-name: >-
+  ${{
+    github.event_name == 'workflow_dispatch' && (inputs.package_only && format('Release (dry-run package_only on {0})', inputs.tag || github.ref_name) || format('Release {0}', inputs.tag || github.ref_name)) ||
+    format('Release {0}', inputs.tag || github.ref_name)
+  }}
 
 # Reproducible cross-platform release pipeline (DESIGN 11.4).
 #
@@ -67,7 +73,7 @@ env:
 
 jobs:
   gate:
-    name: tag, ancestry and required CI
+    name: Validate Release Gate & Required CI
     if: vars.CI_DISABLED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -179,7 +185,7 @@ jobs:
         run: bash scripts/release-ci.sh
 
   build:
-    name: build twice (${{ matrix.target }})
+    name: Reproducible Build (${{ matrix.target }})
     needs: gate
     strategy:
       fail-fast: false
@@ -454,7 +460,7 @@ jobs:
           if-no-files-found: error
 
   finalize:
-    name: assemble, sign and publish release
+    name: Finalize & Publish Release
     needs: [gate, build]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04

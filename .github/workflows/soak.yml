@@ -1,4 +1,10 @@
-name: soak
+name: Hub Soak
+
+run-name: >-
+  ${{
+    github.event_name == 'workflow_dispatch' && format('Hub Soak ({0} iterations on {1})', inputs.iterations || '2000', github.ref_name) ||
+    'Hub Soak (weekly memory & leak check)'
+  }}
 
 # Weekly hub soak test (tests/soak.rs) on linux-x64 and on manual dispatch, never on pull
 # requests. Verifies descriptors, threads and live tasks stay level, and anonymous memory
@@ -33,7 +39,7 @@ env:
 
 jobs:
   soak:
-    name: hub soak (linux-x64)
+    name: Hub Soak (linux-x64)
     if: vars.CI_DISABLED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75

@@ -1,4 +1,11 @@
-name: ci watch
+name: CI Auto-Retry Watch
+
+run-name: >-
+  ${{
+    github.event_name == 'workflow_dispatch' && 'CI Auto-Retry Watch (manual sweep)' ||
+    github.event_name == 'schedule' && 'CI Auto-Retry Watch (scheduled sweep)' ||
+    format('CI Auto-Retry Watch (after CI #{0})', github.event.workflow_run.run_number)
+  }}
 
 # Manual by default. Set repository variable CI_AUTO_RETRY=on to enable automatic sweeps.
 # Reruns failed jobs of a failed ci run on open pull requests or the newest push run on main,
@@ -8,7 +15,7 @@ name: ci watch
 
 on:
   workflow_run:
-    workflows: [ci]
+    workflows: [CI]
     types: [completed]
   schedule:
     - cron: "*/15 * * * *"
@@ -27,7 +34,7 @@ env:
 
 jobs:
   watch:
-    name: watch
+    name: Rerun Failed CI Jobs & Report Main
     if: vars.CI_DISABLED != 'true' && (github.event_name == 'workflow_dispatch' || vars.CI_AUTO_RETRY == 'on')
     concurrency:
       group: ci-watch

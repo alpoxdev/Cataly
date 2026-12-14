@@ -315,3 +315,86 @@ fn ci_workflow_gates_dev_and_main_without_cancelling_pushes_and_rolls_up_all_job
         "`ci-required.needs` must list every other job in ci.yml so no check escapes branch protection"
     );
 }
+
+#[test]
+fn workflows_and_jobs_have_clear_display_names_and_valid_workflow_run_links() {
+    let mut workflow_names = BTreeSet::new();
+    let mut workflow_run_refs: Vec<(String, String)> = Vec::new();
+    let mut failures = Vec::new();
+
+    for path in workflow_files() {
+        let text = fs::read_to_string(&path).unwrap();
+        let file = rel(&path);
+
+        let name = text
+            .lines()
+            .find_map(|line| line.strip_prefix("name:").map(str::trim));
+        match name {
+            Some(val) if val.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                workflow_names.insert(val.trim_matches(['"', '\'']).to_owned());
+            }
+            Some(val) => failures.push(format!(
+                "{file}: top-level `name:` must be capitalized Title Case, got `{val}`"
+            )),
+            None => failures.push(format!("{file}: missing top-level `name:`")),
+        }
+
+        if !text.lines().any(|line| line.starts_with("run-name:")) {
+            failures.push(format!("{file}: missing top-level `run-name:`"));
+        }
+
+        let mut in_workflow_run = false;
+        for line in text.lines() {
+            if line.starts_with("  workflow_run:") {
+                in_workflow_run = true;
+                continue;
+            }
+            if in_workflow_run {
+                if !line.is_empty()
+                    && !line.starts_with("    ")
+                    && !line.trim_start().starts_with('#')
+                {
+                    in_workflow_run = false;
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("    workflows:") {
+                    for item in rest.trim().trim_matches(['[', ']']).split(',') {
+                        let wf = item.trim().trim_matches(['"', '\'']);
+                        if !wf.is_empty() {
+                            workflow_run_refs.push((file.clone(), wf.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (job_id, body) in parse_jobs(&text) {
+            let job_name = body
+                .iter()
+                .find_map(|l| l.strip_prefix("    name:").map(str::trim));
+            match job_name {
+                Some(val)
+                    if val.starts_with(|c: char| c.is_ascii_uppercase())
+                        || val.starts_with("${{") => {}
+                Some(val) => failures.push(format!(
+                    "{file}: job `{job_id}` name must start with an uppercase title or expression, got `{val}`"
+                )),
+                None => failures.push(format!("{file}: job `{job_id}` is missing explicit `name:`")),
+            }
+        }
+    }
+
+    for (file, referenced) in workflow_run_refs {
+        if !workflow_names.contains(&referenced) {
+            failures.push(format!(
+                "{file}: `workflow_run.workflows` references `{referenced}`, which matches no workflow `name:` ({workflow_names:?})"
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "workflow display-name / workflow_run reference violations:\n{}",
+        failures.join("\n")
+    );
+}

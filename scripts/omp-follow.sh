@@ -7,8 +7,8 @@
 #   sh scripts/omp-follow.sh [--dry-run] report <version> <body-file>
 #
 # decide reads the run's jobs and logs and prints, in GITHUB_OUTPUT form, `action` (none, bump or
-# report), `version` (the OMP release its `contract against latest OMP` jobs ran, which the
-# `targets` job resolves once per run) and `body` (the pull request or issue text). A release
+# report), `version` (the OMP release its `Contract against latest OMP` jobs ran, which the
+# `Changed Paths & Targets` job resolves once per run) and `body` (the pull request or issue text). A release
 # newer than TESTED in src/omp/mod.rs, the one place that names the tested version, gives bump
 # when every target passed and report when any target failed. Anything else gives none: a release
 # at or below TESTED, a run that is not a nightly or dispatch on main, a run where some target
@@ -117,7 +117,7 @@ job_log() {
 
 # The section of failed target $1 in the issue body.
 failed_section() {
-	name="contract against latest OMP ($1)"
+	name="Contract against latest OMP ($1)"
 	job_log "$(job "$name" id)"
 	steps=$(jq -r --arg n "$name" \
 		'map(select(.name == $n))[0] | [.steps[]? | select(.conclusion == "failure") | .name] | join(", ")' \
@@ -177,8 +177,8 @@ decide() {
 	fi
 	gh api --paginate "repos/$repo/actions/runs/$run/jobs?per_page=100" > "$tmp/pages.json"
 	jq -s '[.[].jobs[]]' "$tmp/pages.json" > "$tmp/jobs.json"
-	id=$(job targets id)
-	[ "$id" != missing ] || none "run $run has no targets job"
+	id=$(job "Changed Paths & Targets" id)
+	[ "$id" != missing ] || none "run $run has no Changed Paths & Targets job"
 	log_flag=
 	if gh api --help | grep -q -- '--allow-escape-sequences'; then
 		log_flag=--allow-escape-sequences
@@ -191,12 +191,12 @@ decide() {
 
 	passed="" failed="" other="" minimum_failed="" minimum_unconfirmed=""
 	for t in $targets; do
-		case $(job "contract against latest OMP ($t)" conclusion) in
+		case $(job "Contract against latest OMP ($t)" conclusion) in
 		success) passed="$passed $t" ;;
 		failure) failed="$failed $t" ;;
 		*) other="$other $t" ;;
 		esac
-		case $(job "contract against OMP ($t)" conclusion) in
+		case $(job "Contract against OMP ($t)" conclusion) in
 		success) ;;
 		failure) minimum_failed="$minimum_failed $t" ;;
 		*) minimum_unconfirmed="$minimum_unconfirmed $t" ;;
@@ -228,7 +228,7 @@ decide() {
 			echo "Cataly's contract suite passed against stock OMP $tag on all five targets in the $kind ci run on main (commit $sha): $url"
 			echo
 			for t in $targets; do
-				echo "- $t: $(job "contract against latest OMP ($t)" html_url)"
+				echo "- $t: $(job "Contract against latest OMP ($t)" html_url)"
 			done
 			echo
 			echo "This raises \`TESTED\` in \`src/omp/mod.rs\`, the newest OMP the contract suite passed on, from $tested to $version. \`cataly health\` uses it for its \"untested above\" note."

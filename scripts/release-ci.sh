@@ -4,8 +4,8 @@ set -euo pipefail
 
 api="repos/$GITHUB_REPOSITORY/actions"
 allow_dev="${CATALY_RELEASE_ALLOW_DEV:-0}"
-required=$(jq -nc '["targets", "quality", "cargo deny", "workflow lint", "powershell syntax", "docs", "CI Required"] + (["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"]
-    | map("build (\(.))", "build with voice (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))", "release smoke (\(.))"))')
+required=$(jq -nc '["Changed Paths & Targets", "Quality Guardrails", "Cargo Deny & Dependency Ceilings", "Workflow Lint", "PowerShell Syntax", "Documentation Checks", "CI Required"] + (["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"]
+    | map("Build & Test (\(.))", "Build & Test with Voice (\(.))", "Release Build & Budgets (\(.))", "Contract against OMP (\(.))", "Contract against latest OMP (\(.))", "Release Smoke (\(.))"))')
 runs=$(gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" |
     jq -r --arg sha "$GITHUB_SHA" --arg allow_dev "$allow_dev" '.workflow_runs[]
         | select(.head_sha == $sha and (

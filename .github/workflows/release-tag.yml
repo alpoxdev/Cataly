@@ -1,4 +1,10 @@
-name: release tag
+name: Release Tag
+
+run-name: >-
+  ${{
+    github.event_name == 'workflow_dispatch' && format('Release Tag ({0}, sha={1})', inputs.dry_run && 'dry-run' || 'live', inputs.sha || 'HEAD') ||
+    format('Release Tag: Evaluate main commit {0}', github.event.workflow_run.head_sha)
+  }}
 
 # Creates the git tag v<version> from Cargo.toml on main once exact-commit CI passed,
 # and invokes release.yml. Automatic tagging on main push is OFF by default and activates
@@ -7,7 +13,7 @@ name: release tag
 
 on:
   workflow_run:
-    workflows: [ci]
+    workflows: [CI]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -36,7 +42,7 @@ env:
 
 jobs:
   plan:
-    name: Evaluate release tag
+    name: Choose Release Tag
     if: >-
       vars.CI_DISABLED != 'true' &&
       (github.event_name == 'workflow_dispatch' ||
@@ -123,7 +129,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   tag:
-    name: Create release tag
+    name: Create Release Tag
     needs: plan
     if: needs.plan.outputs.tag != ''
     runs-on: ubuntu-24.04

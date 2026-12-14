@@ -86,8 +86,8 @@ impl Fake {
         std::fs::write(self.root.join("gh-data").join(file), body).unwrap();
     }
 
-    /// Ci run 7 of `event` on `branch`, whose `targets` job resolved `tag` as the latest OMP: one
-    /// `contract against latest OMP` job per (target, conclusion), each `contract against OMP` job
+    /// Ci run 7 of `event` on `branch`, whose `Changed Paths & Targets` job resolved `tag` as the latest OMP: one
+    /// `Contract against latest OMP` job per (target, conclusion), each `Contract against OMP` job
     /// of the five targets with `minimum`.
     fn ci_run(&self, event: &str, branch: &str, tag: &str, latest: &[(&str, &str)], minimum: &str) {
         self.answer(
@@ -99,13 +99,13 @@ impl Fake {
             .to_string(),
         );
         let mut jobs = vec![json!({
-            "id": 1, "name": "targets", "conclusion": "success",
+            "id": 1, "name": "Changed Paths & Targets", "conclusion": "success",
             "html_url": format!("{RUN_URL}/job/1"), "steps": []
         })];
         for (n, (target, conclusion)) in (100..).zip(latest) {
             let failed = *conclusion == "failure";
             jobs.push(json!({
-                "id": n, "name": format!("contract against latest OMP ({target})"),
+                "id": n, "name": format!("Contract against latest OMP ({target})"),
                 "conclusion": conclusion, "html_url": format!("{RUN_URL}/job/{n}"),
                 "steps": [
                     { "name": "Install stock OMP, checked against SHA256SUMS.txt", "conclusion": "success" },
@@ -121,7 +121,7 @@ impl Fake {
                 break;
             }
             jobs.push(json!({
-                "id": n, "name": format!("contract against OMP ({target})"),
+                "id": n, "name": format!("Contract against OMP ({target})"),
                 "conclusion": minimum, "html_url": format!("{RUN_URL}/job/{n}"), "steps": []
             }));
         }

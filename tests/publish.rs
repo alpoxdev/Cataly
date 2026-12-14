@@ -329,7 +329,7 @@ impl Setup {
         );
         let jobs: Vec<_> = (500..)
             .zip(ALL)
-            .map(|(id, t)| json!({ "id": id, "name": format!("build twice ({t})"), "conclusion": "success" }))
+            .map(|(id, t)| json!({ "id": id, "name": format!("Reproducible Build ({t})"), "conclusion": "success" }))
             .chain([json!({ "id": 1, "name": "summary", "conclusion": "success" })])
             .collect();
         self.answer(

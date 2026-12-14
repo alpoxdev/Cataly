@@ -1,4 +1,12 @@
-name: ci
+name: CI
+
+run-name: >-
+  ${{
+    github.event_name == 'pull_request' && format('CI #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title) ||
+    github.event_name == 'schedule' && 'CI: Nightly stock OMP compatibility matrix' ||
+    github.event_name == 'workflow_dispatch' && format('CI: Manual dispatch (os={0} on {1})', inputs.os || 'release', github.ref_name) ||
+    format('CI ({0}): {1}', github.ref_name, github.event.head_commit.message)
+  }}
 
 on:
   push:
@@ -49,7 +57,7 @@ jobs:
   # OMP tag once per run so every contract job tests the same upstream release.
   # The omp-follow workflow reads the `OMP latest release:` line printed here.
   targets:
-    name: targets
+    name: Changed Paths & Targets
     if: vars.CI_DISABLED != 'true' && github.event.action != 'closed'
     permissions:
       contents: read
@@ -243,7 +251,7 @@ jobs:
   # Every step after checkout runs under `!cancelled()` without continue-on-error so one run
   # surfaces every violation together while preserving a failing exit status.
   quality:
-    name: quality
+    name: Quality Guardrails
     if: github.event_name != 'schedule' && needs.targets.outputs.code == 'true'
     needs: targets
     runs-on: ubuntu-24.04
@@ -317,7 +325,7 @@ jobs:
   # Advisories, bans, licenses and sources (cargo-deny 0.22.1, SHA-256 verified),
   # plus exact per-target dependency count ceilings (scripts/dependency-ceilings).
   deny:
-    name: cargo deny
+    name: Cargo Deny & Dependency Ceilings
     if: github.event_name != 'schedule' && needs.targets.outputs.code == 'true'
     needs: targets
     runs-on: ubuntu-24.04
@@ -364,7 +372,7 @@ jobs:
 
   # Lints every GitHub Actions workflow (including embedded shellcheck) and all shell scripts.
   workflow-lint:
-    name: workflow lint
+    name: Workflow Lint
     if: github.event_name != 'schedule' && (needs.targets.outputs.workflows == 'true' || needs.targets.outputs.code == 'true')
     needs: targets
     runs-on: ubuntu-24.04
@@ -406,7 +414,7 @@ jobs:
 
   # Verifies PowerShell AST syntax under both Windows PowerShell 5.1 and PowerShell 7.
   powershell-syntax:
-    name: powershell syntax
+    name: PowerShell Syntax
     if: github.event_name != 'schedule' && (needs.targets.outputs.powershell == 'true' || needs.targets.outputs.code == 'true')
     needs: targets
     runs-on: windows-latest
@@ -451,7 +459,7 @@ jobs:
 
   # Verifies UTF-8 encoding, relative Markdown links, and CHANGELOG.md / release-notes consistency.
   docs:
-    name: docs
+    name: Documentation Checks
     if: github.event_name != 'schedule' && (needs.targets.outputs.docs == 'true' || needs.targets.outputs.code == 'true')
     needs: targets
     runs-on: ubuntu-24.04
@@ -466,7 +474,7 @@ jobs:
 
   # Platform build, lint, and full test matrix (without and with --features voice).
   build:
-    name: ${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})
+    name: ${{ matrix.voice && 'Build & Test with Voice' || 'Build & Test' }} (${{ matrix.target }})
     if: github.event_name != 'schedule' && needs.targets.outputs.has_build == 'true'
     needs: targets
     strategy:
@@ -544,7 +552,7 @@ jobs:
 
   # Release binaries (with and without voice), binary size limits, and idle memory budgets.
   release:
-    name: release build (${{ matrix.target }})
+    name: Release Build & Budgets (${{ matrix.target }})
     if: github.event_name != 'schedule' && needs.targets.outputs.has_release == 'true'
     needs: targets
     strategy:
@@ -631,7 +639,7 @@ jobs:
   # Stock OMP contract suite (minimum supported release on every code change; also latest
   # on pushes, extended PRs, dispatches, and nightly schedule).
   contract:
-    name: contract against ${{ matrix.omp_name }} (${{ matrix.target }})
+    name: Contract against ${{ matrix.omp_name }} (${{ matrix.target }})
     if: needs.targets.outputs.has_contract == 'true'
     needs: targets
     strategy:
@@ -707,7 +715,7 @@ jobs:
 
   # End-to-end signed installer smoke using a throwaway Ed25519 key in an isolated home.
   smoke:
-    name: release smoke (${{ matrix.target }})
+    name: Release Smoke (${{ matrix.target }})
     if: github.event_name != 'schedule' && needs.targets.outputs.has_smoke == 'true'
     needs: targets
     strategy:

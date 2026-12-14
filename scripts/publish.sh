@@ -6,7 +6,7 @@
 #
 #   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its five
 #      artifacts binary-<target> are downloaded and each binary and the Windows Setup must match
-#      the "sha256 <asset name>" check-run annotation of the job "build twice (<target>)",
+#      the "sha256 <asset name>" check-run annotation of the job "Reproducible Build (<target>)",
 #      read through the GitHub API.
 #   2. scripts/release.sh signs them into release-local/v<version>, next to the repository. An
 #      existing folder from an earlier run is kept and checked instead: both installers as in this
@@ -189,8 +189,8 @@ conclusion=$(raw "$run" | jq -r .conclusion)
 jobs=$(gh api "repos/$repo_slug/actions/runs/$run_id/jobs?per_page=100") || fail "the jobs of $run_url could not be read"
 digests=""
 for target in $targets; do
-	job=$(raw "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
-	[ -n "$job" ] || fail "the release run $run_url has no successful job 'build twice ($target)'"
+	job=$(raw "$jobs" | jq -r --arg n "Reproducible Build ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
+	[ -n "$job" ] || fail "the release run $run_url has no successful job 'Reproducible Build ($target)'"
 	annotations=$(gh api "repos/$repo_slug/check-runs/$job/annotations") || fail "the annotations of the $target build job could not be read"
 	hash=$(annotated_digest "cataly-$version-$target")
 	digests="$digests $target=$hash"

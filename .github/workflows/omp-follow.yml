@@ -1,4 +1,6 @@
-name: omp follow
+name: OMP Compatibility Follow
+
+run-name: "OMP Compatibility Follow (CI #${{ github.event.workflow_run.run_number }})"
 
 # Follows stock OMP releases (DESIGN 3.4 and 10.5). After a nightly or manually dispatched
 # ci run on main, `decide` reads that run's `contract against latest OMP` jobs. A release
@@ -9,7 +11,7 @@ name: omp follow
 
 on:
   workflow_run:
-    workflows: [ci]
+    workflows: [CI]
     types: [completed]
     branches: [main]
 
@@ -26,7 +28,7 @@ env:
 
 jobs:
   decide:
-    name: read the contract run
+    name: Read Stock OMP Contract Run
     if: >-
       vars.OMP_FOLLOW_DISABLED != 'true' &&
       vars.CI_DISABLED != 'true' &&
@@ -53,7 +55,7 @@ jobs:
         run: sh scripts/omp-follow.sh decide "$RUN_ID" >> "$GITHUB_OUTPUT"
 
   bump:
-    name: raise TESTED
+    name: Raise Tested OMP Version
     needs: decide
     if: needs.decide.outputs.action == 'bump'
     runs-on: ubuntu-24.04
@@ -74,7 +76,7 @@ jobs:
           sh scripts/omp-follow.sh bump "$VERSION" "$RUNNER_TEMP/body.md"
 
   report:
-    name: report the break
+    name: Report Stock OMP Compatibility Break
     needs: decide
     if: needs.decide.outputs.action == 'report'
     runs-on: ubuntu-24.04

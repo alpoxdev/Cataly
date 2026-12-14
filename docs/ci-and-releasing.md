@@ -10,16 +10,16 @@ date by [`.github/dependabot.yml`](../.github/dependabot.yml) and enforced by
 `tests/workflow_guards.rs`). Every workflow declares least-privilege `permissions` and explicit
 `timeout-minutes` on every job.
 
-| Workflow | Triggers | Purpose |
-| --- | --- | --- |
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `push` / `pull_request` (`dev`, `main`), nightly `schedule`, `workflow_dispatch` | Full multi-OS CI matrix (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`), quality/lint/rustdoc/Bun checks, `cargo deny`, `actionlint` + `shellcheck`, PowerShell 5.1/7 AST checks, docs/link checks, binary size & idle memory budgets, stock OMP contracts, installer smoke, and the single `CI Required` rollup gate. |
-| [`.github/workflows/provenance.yml`](../.github/workflows/provenance.yml) | `push` / `pull_request` (`dev`, `main`) | Enforces [`docs/provenance.md`](provenance.md) via `scripts/provenance-check.sh`. |
-| [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `push` tag `v*`, `workflow_call`, `workflow_dispatch` | Verifies exact-commit CI passed, runs reproducible byte-for-byte double builds across all 5 targets, runs optional macOS & Windows signing, packs npm tarballs, signs `SHA256SUMS` with Ed25519, smoke-tests fresh install, and creates/publishes the GitHub Release. |
-| [`.github/workflows/release-tag.yml`](../.github/workflows/release-tag.yml) | `workflow_run` (`ci` on `main`), `workflow_dispatch` | Evaluates `Cargo.toml` version and exact-commit CI, atomically creates `v<version>` tag via GitHub API, and calls `release.yml`. Automatic tagging is off until `vars.RELEASE_AUTO == 'true'`. |
-| [`.github/workflows/publish-npm.yml`](../.github/workflows/publish-npm.yml) | `pull_request` (`npm/**`, `scripts/npm-pack.sh`), `release` (`published`), `workflow_dispatch` | Validates the 6 npm tarballs (`cataly-<target>` x5 + `cataly` wrapper) with `--dry-run` on PRs, and publishes in dependency order with `--provenance` when `vars.NPM_PUBLISH == 'true'`. |
-| [`.github/workflows/omp-follow.yml`](../.github/workflows/omp-follow.yml) | `workflow_run` (`ci` on `main`, nightly/dispatch) | Tracks upstream stock OMP compatibility: opens/updates the `omp/tested` PR when all 5 targets pass, or opens/updates a break issue on failure. |
-| [`.github/workflows/ci-watch.yml`](../.github/workflows/ci-watch.yml) | `workflow_dispatch`, optional `workflow_run` / `schedule` | Retries failed CI jobs up to attempt 3 when manually dispatched or when `vars.CI_AUTO_RETRY == 'on'`. Never checks out PR code. |
-| [`.github/workflows/soak.yml`](../.github/workflows/soak.yml) | Weekly Monday `schedule`, `workflow_dispatch` | Runs the `hub_soak` memory/FD/task leak suite on `linux-x64` against `CATALY_SOAK_ANON_KIB`. |
+| Workflow | Sidebar Name | Triggers | Purpose |
+| --- | --- | --- | --- |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `CI` | `push` / `pull_request` (`dev`, `main`), nightly `schedule`, `workflow_dispatch` | Full multi-OS CI matrix (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`), `Quality Guardrails`, `Cargo Deny & Dependency Ceilings`, `Workflow Lint`, `PowerShell Syntax`, `Documentation Checks`, `Build & Test`, `Release Build & Budgets`, `Contract against OMP / latest OMP`, `Release Smoke`, and the single `CI Required` rollup gate. |
+| [`.github/workflows/provenance.yml`](../.github/workflows/provenance.yml) | `Provenance` | `push` / `pull_request` (`dev`, `main`) | Runs `Provenance Check` (`scripts/provenance-check.sh`) per [`docs/provenance.md`](provenance.md). |
+| [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `Release` | `push` tag `v*`, `workflow_call`, `workflow_dispatch` | Runs `Validate Release Gate & Required CI`, byte-for-byte `Reproducible Build (<target>)` across all 5 targets, optional macOS & Windows signing, npm packing, Ed25519 signing, and `Finalize & Publish Release`. |
+| [`.github/workflows/release-tag.yml`](../.github/workflows/release-tag.yml) | `Release Tag` | `workflow_run` (`CI` on `main`), `workflow_dispatch` | Evaluates `Cargo.toml` version and exact-commit CI (`Choose Release Tag`), atomically creates `v<version>` (`Create Release Tag`), and calls `Release`. Automatic tagging is off until `vars.RELEASE_AUTO == 'true'`. |
+| [`.github/workflows/publish-npm.yml`](../.github/workflows/publish-npm.yml) | `Publish npm packages` | `pull_request` (`npm/**`, `scripts/npm-pack.sh`), `release` (`published`), `workflow_dispatch` | Validates the 6 npm tarballs (`Package & Dry-Run Publish`) on PRs and publishes in dependency order (`Publish to npm`) with `--provenance` when `vars.NPM_PUBLISH == 'true'`. |
+| [`.github/workflows/omp-follow.yml`](../.github/workflows/omp-follow.yml) | `OMP Compatibility Follow` | `workflow_run` (`CI` on `main`, nightly/dispatch) | Tracks upstream stock OMP compatibility: opens/updates `omp/tested` PR (`Raise Tested OMP Version`) when all 5 targets pass, or opens/updates a break issue (`Report Stock OMP Compatibility Break`). |
+| [`.github/workflows/ci-watch.yml`](../.github/workflows/ci-watch.yml) | `CI Auto-Retry Watch` | `workflow_dispatch`, optional `workflow_run` (`CI`) / `schedule` | Retries failed CI jobs up to attempt 3 when manually dispatched or when `vars.CI_AUTO_RETRY == 'on'`. Never checks out PR code. |
+| [`.github/workflows/soak.yml`](../.github/workflows/soak.yml) | `Hub Soak` | Weekly Monday `schedule`, `workflow_dispatch` | Runs `Hub Soak (linux-x64)` memory/FD/task leak suite (`tests/soak.rs`) against `CATALY_SOAK_ANON_KIB`. |
 
 Shared composite actions:
 
@@ -36,17 +36,18 @@ Shared composite actions:
    - Release PRs merge `dev` into `main` with updated `Cargo.toml`, `CHANGELOG.md`, and
      `release-notes/v<version>.md`.
 2. **Required status checks (GitHub Rulesets on `dev` and `main`):**
-   - Require `CI Required` (from `ci.yml`) and `provenance` (from `provenance.yml`).
+   - Require `CI Required` (from `CI`) and `Provenance Check` (from `Provenance`).
    - Because `CI Required` runs with `always()` and checks that at least one downstream gate
      succeeded while none failed or were cancelled, docs-only PRs pass quickly without hanging
      branch protection.
 3. **Pull request classification and labels:**
    - **Docs-only PRs** (`*.md`, `docs/*`, `spec/*`, `release-notes/*`, `LICENSE`, `NOTICE`,
-     `.github/*.md`, `.github/ISSUE_TEMPLATE/*`, `.github/CODEOWNERS`): run `targets`, `docs`, and
-     `CI Required`.
-   - **Standard code PRs:** run `quality`, `cargo deny`, `workflow lint`, `powershell syntax`,
-     `docs`, `build` on `linux-x64` & `linux-arm64`, `build with voice` on `linux-x64`, and minimum
-     stock OMP contracts on Linux.
+     `.github/*.md`, `.github/ISSUE_TEMPLATE/*`, `.github/CODEOWNERS`): run `Changed Paths & Targets`,
+     `Documentation Checks`, and `CI Required`.
+   - **Standard code PRs:** run `Quality Guardrails`, `Cargo Deny & Dependency Ceilings`,
+     `Workflow Lint`, `PowerShell Syntax`, `Documentation Checks`, `Build & Test` on `linux-x64` &
+     `linux-arm64`, `Build & Test with Voice` on `linux-x64`, and minimum stock OMP contracts on
+     Linux.
    - **Path-triggered platform expansion:** touching `*macos*` / `*darwin*` automatically adds
      `darwin-arm64`; touching `*.ps1`, `crates/windows-setup/*`, or `*windows*` automatically adds
      `windows-x64` (including Windows smoke).
@@ -156,12 +157,12 @@ openssl pkey -in cataly-release.pem -pubout -outform DER \
 
 All three release/publishing workflows default manual dispatches to safe dry runs:
 
-- **Dry-run 5-platform reproducible build:** Actions -> `release` -> Run workflow with
+- **Dry-run 5-platform reproducible build:** Actions -> `Release` -> Run workflow with
   `package_only: true` (default). Builds all 5 targets twice, compares byte-for-byte, packs npm
   tarballs, and uploads `release-bundle-<version>` without touching Git tags, Releases, or npm.
-- **Dry-run tag evaluation:** Actions -> `release tag` -> Run workflow with `dry_run: true`
+- **Dry-run tag evaluation:** Actions -> `Release Tag` -> Run workflow with `dry_run: true`
   (default). Verifies `Cargo.toml` version and `scripts/release-ci.sh` without creating a tag.
-- **Dry-run npm packaging:** Actions -> `publish npm` -> Run workflow with `dry_run: true`
+- **Dry-run npm packaging:** Actions -> `Publish npm packages` -> Run workflow with `dry_run: true`
   (default) and empty `release_tag` (uses fixtures) or an existing release tag.
 
 ## Production Release Runbook

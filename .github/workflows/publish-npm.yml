@@ -1,4 +1,11 @@
-name: publish npm
+name: Publish npm packages
+
+run-name: >-
+  ${{
+    github.event_name == 'pull_request' && format('Publish npm packages (dry-run PR #{0})', github.event.pull_request.number) ||
+    github.event_name == 'release' && format('Publish npm packages ({0})', github.event.release.tag_name) ||
+    format('Publish npm packages ({0}, tag={1})', inputs.dry_run && 'dry-run' || 'live', inputs.release_tag || 'fixture')
+  }}
 
 # Packages and publishes Cataly's six npm packages (`cataly-<target>` x5 + `cataly` wrapper)
 # using npm Trusted Publishing (GitHub OIDC + --provenance) or optional NPM_TOKEN fallback.
@@ -47,7 +54,7 @@ env:
 
 jobs:
   plan:
-    name: Resolve npm source and mode
+    name: Resolve Source, Version & Mode
     if: vars.CI_DISABLED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -147,7 +154,7 @@ jobs:
           echo "source=$source version=$version dist_tag=$dist_tag mode=$mode"
 
   dry-run:
-    name: Pack and dry-run npm packages
+    name: Package & Dry-Run Publish
     needs: plan
     if: needs.plan.outputs.skip != 'true' && needs.plan.outputs.mode == 'dry-run'
     runs-on: ubuntu-24.04
@@ -242,7 +249,7 @@ jobs:
           done
 
   publish:
-    name: Publish npm packages
+    name: Publish to npm
     needs: plan
     if: needs.plan.outputs.skip != 'true' && needs.plan.outputs.mode == 'publish'
     runs-on: ubuntu-24.04

@@ -57,13 +57,15 @@ and on manual dispatch, across the five release targets: `linux-x64` (`ubuntu-24
 (`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`), `darwin-x64` (`macos-15-intel`), and
 `windows-x64` (`windows-latest`).
 
-- Docs-only pull requests run `targets`, `docs` (`scripts/ci-docs-check.py`), and `CI Required`,
-  skipping Rust and platform build jobs while still satisfying required branch checks.
-- Code pull requests default to `targets`, `quality`, `cargo deny`, `workflow lint`,
-  `powershell syntax`, `docs`, `build` on both Linux architectures, `build with voice` on
-  `linux-x64`, and minimum OMP contracts on Linux. `provenance` runs separately in
-  `.github/workflows/provenance.yml`. Touching macOS or Windows files expands the PR matrix
-  automatically; you can also add the `macos`, `windows`, or `ci:all` labels and re-run all jobs.
+- Docs-only pull requests run `Changed Paths & Targets`, `Documentation Checks`
+  (`scripts/ci-docs-check.py`), and `CI Required`, skipping Rust and platform build jobs while still
+  satisfying required branch checks.
+- Code pull requests default to `Changed Paths & Targets`, `Quality Guardrails`,
+  `Cargo Deny & Dependency Ceilings`, `Workflow Lint`, `PowerShell Syntax`, `Documentation Checks`,
+  `Build & Test` on both Linux architectures, `Build & Test with Voice` on `linux-x64`, and minimum
+  OMP contracts on Linux. `Provenance Check` runs separately in `.github/workflows/provenance.yml`.
+  Touching macOS or Windows files expands the PR matrix automatically; you can also add the `macos`,
+  `windows`, or `ci:all` labels and re-run all jobs.
 - Pushes to `dev` or `main` and manual dispatches with `os=release` (the default) run all checks on
   both Linux architectures, Apple Silicon, and Windows. `os=all` also runs Intel Mac. A dispatch can
   instead select one family: `linux`, `macos` (both architectures), or `windows`.
@@ -75,28 +77,30 @@ Every Rust/Bun job sets up through `.github/actions/setup`: the toolchain from `
 with its cache per `extension/bun.lock`. Windows jobs also initialize the MSVC toolchain via
 `.github/actions/msvc-dev-cmd`.
 
-- `quality`: `cargo fmt --all -- --check`, `cargo metadata --locked`, `cargo clippy` (default and
-  `--workspace --features voice`), `cargo doc` with `RUSTDOCFLAGS=-D warnings`, Bun extension
-  install/typecheck/tests/`bun audit --audit-level=critical`, `node --check npm/cataly/bin/cataly.js`,
-  and the CI/packaging Rust tests (`workflow_guards`, `package`, `release_ci`, `ci_watch`,
-  `omp_follow`).
-- `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, verified by SHA-256),
-  then `scripts/dependency-count.sh` against `scripts/dependency-ceilings`. A pull request that
-  changes a count updates `scripts/dependency-ceilings` and `docs/third-party.md` and explains why.
-- `workflow lint`: `actionlint` across `.github/workflows/*.yml` and `shellcheck` across
+- `Quality Guardrails`: `cargo fmt --all -- --check`, `cargo metadata --locked`, `cargo clippy`
+  (default and `--workspace --features voice`), `cargo doc` with `RUSTDOCFLAGS=-D warnings`, Bun
+  extension install/typecheck/tests/`bun audit --audit-level=critical`,
+  `node --check npm/cataly/bin/cataly.js`, and the CI/packaging Rust tests (`workflow_guards`,
+  `package`, `release_ci`, `ci_watch`, `omp_follow`).
+- `Cargo Deny & Dependency Ceilings`: advisories, bans, licences and sources (cargo-deny 0.22.1,
+  verified by SHA-256), then `scripts/dependency-count.sh` against `scripts/dependency-ceilings`. A
+  pull request that changes a count updates `scripts/dependency-ceilings` and `docs/third-party.md`
+  and explains why.
+- `Workflow Lint`: `actionlint` across `.github/workflows/*.yml` and `shellcheck` across
   `install.sh`, `.githooks/pre-commit`, and `scripts/*.sh`.
-- `powershell syntax`: AST syntax validation of `install.ps1`, `scripts/build-windows-setup.ps1`,
+- `PowerShell Syntax`: AST syntax validation of `install.ps1`, `scripts/build-windows-setup.ps1`,
   and `scripts/windows-smoke.ps1` under both Windows PowerShell 5.1 and PowerShell 7.
-- `docs`: `scripts/ci-docs-check.py` (UTF-8 encoding, relative Markdown/HTML links, `CHANGELOG.md`,
-  and `release-notes/v<version>.md`).
-- `build (<target>)` and `build with voice (<target>)`: format check, clippy, full test suite via
-  `scripts/ci-test.sh` (Unix) or native `cargo test` (Windows), and Bun extension checks.
-- `release build (<target>)`: both release builds, binary size limits, and idle memory budgets (or
-  `scripts/windows-smoke.ps1` on Windows).
-- `contract against OMP (<target>)` and `contract against latest OMP (<target>)`: every `contract*`
+- `Documentation Checks`: `scripts/ci-docs-check.py` (UTF-8 encoding, relative Markdown/HTML links,
+  `CHANGELOG.md`, and `release-notes/v<version>.md`).
+- `Build & Test (<target>)` and `Build & Test with Voice (<target>)`: format check, clippy, full
+  test suite via `scripts/ci-test.sh` (Unix) or native `cargo test` (Windows), and Bun extension
+  checks.
+- `Release Build & Budgets (<target>)`: both release builds, binary size limits, and idle memory
+  budgets (or `scripts/windows-smoke.ps1` on Windows).
+- `Contract against OMP (<target>)` and `Contract against latest OMP (<target>)`: every `contract*`
   test against stock OMP `v19.1.1` (minimum supported) and the latest upstream release, verified
   against `SHA256SUMS.txt`.
-- `release smoke (<target>)`: builds a release binary with a throwaway Ed25519 key, signs local
+- `Release Smoke (<target>)`: builds a release binary with a throwaway Ed25519 key, signs local
   assets, installs via `install.sh` or `scripts/windows-smoke.ps1 -SignedInstall`, and checks
   `cataly version` and `cataly health`.
 
@@ -111,17 +115,18 @@ variable `CI_DISABLED` to `true`.
 ### Reruns
 
 By default failures stay visible without automatic retries. Re-run a specific job on GitHub, or
-dispatch `ci watch` to sweep open pull requests and the latest push to `main` once. Set the
-repository variable `CI_AUTO_RETRY` to `on` to also run the sweep after CI and every 15 minutes.
-`.github/workflows/ci-watch.yml` runs `scripts/ci-watch.sh` on `ubuntu-24.04`, retrying failed jobs
-up to attempt 3 and opening or updating "main CI fails after 3 attempts" when `main` fails three
-times. It never merges and never checks out pull request code.
+dispatch `CI Auto-Retry Watch` to sweep open pull requests and the latest push to `main` once. Set
+the repository variable `CI_AUTO_RETRY` to `on` to also run the sweep after `CI` and every 15
+minutes. `.github/workflows/ci-watch.yml` runs `scripts/ci-watch.sh` on `ubuntu-24.04`, retrying
+failed jobs up to attempt 3 and opening or updating "main CI fails after 3 attempts" when `main`
+fails three times. It never merges and never checks out pull request code.
 
 ### Following OMP releases
 
-`.github/workflows/omp-follow.yml` runs after each nightly or manually dispatched `ci` run on
-`main` (pause with `OMP_FOLLOW_DISABLED=true`) and reads that run's `contract against latest OMP`
-jobs. `TESTED` in `src/omp/mod.rs` names the newest OMP the contract suite passed on.
+`.github/workflows/omp-follow.yml` (`OMP Compatibility Follow`) runs after each nightly or manually
+dispatched `CI` run on `main` (pause with `OMP_FOLLOW_DISABLED=true`) and reads that run's
+`Contract against latest OMP` jobs. `TESTED` in `src/omp/mod.rs` names the newest OMP the contract
+suite passed on.
 
 - Passed on all five targets: opens or updates the pull request "Mark OMP vX.Y.Z as tested" from
   `omp/tested` and closes the matching break issue on merge.

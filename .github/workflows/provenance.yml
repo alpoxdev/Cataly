@@ -1,4 +1,10 @@
-name: provenance
+name: Provenance
+
+run-name: >-
+  ${{
+    github.event_name == 'pull_request' && format('Provenance #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title) ||
+    format('Provenance ({0}): {1}', github.ref_name, github.event.head_commit.message)
+  }}
 
 # Keeps what enters Cataly within docs/provenance.md ("How new code stays clean"):
 # no unrelated history from another project and no excluded names or record keys.
@@ -25,7 +31,7 @@ env:
 
 jobs:
   provenance:
-    name: provenance
+    name: Provenance Check
     if: vars.CI_DISABLED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
