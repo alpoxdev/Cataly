@@ -102,7 +102,8 @@ pub(crate) fn normalise_origin(url: &str) -> Option<String> {
         let host_part = left.rsplit_once('@').map_or(left, |(_, h)| h);
         (parse_host_port(host_part, false)?, path)
     } else {
-        let (host_part, path) = url.split_once('/')?;
+        let trimmed = url.trim_start_matches('/');
+        let (host_part, path) = trimmed.split_once('/')?;
         (parse_host_port(host_part, false)?, path)
     };
     let path = path.trim_end_matches('/');
@@ -290,6 +291,10 @@ mod tests {
             normalise_origin("https://gitlab.com/group/sub/proj.git").as_deref(),
             Some("gitlab.com/group/sub/proj")
         );
+        assert_eq!(
+            normalise_origin("/tmp/.tmp123/work/origin.git").as_deref(),
+            Some("tmp/.tmp123/work/origin")
+        );
         for bad in [
             "",
             "cataly-core",
@@ -297,6 +302,8 @@ mod tests {
             "https://h/o",
             "file:///tmp/x",
             "h/../n/x",
+            "/tmp/origin.git",
+            "/tmp/./origin.git",
             "https://github.com/./repo",
             "https://github.com/owner/.",
             "https://github.com:bad/a/b",
