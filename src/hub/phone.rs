@@ -315,6 +315,11 @@ fn calling_code(number: &str) -> &str {
     digits.get(..len).unwrap_or(digits)
 }
 
+/// Only an omitted zone permits a default. `Param::text` alone also drops blank values.
+fn given_zone(input: &Value) -> Result<Option<&str>, String> {
+    p::ZONE.raw(input).map(|_| p::ZONE.some(input)).transpose()
+}
+
 /// The time zone of the person called: the one given, or the owner's when the number is in the
 /// owner's country.
 pub(crate) fn callee_zone(
@@ -322,7 +327,7 @@ pub(crate) fn callee_zone(
     number: &str,
     given: Option<&str>,
 ) -> Result<jiff::tz::TimeZone, String> {
-    if let Some(z) = given.map(str::trim).filter(|z| !z.is_empty()) {
+    if let Some(z) = given.map(str::trim) {
         return jiff::tz::TimeZone::get(z)
             .map_err(|_| format!("zone: {z} is not an IANA time zone"));
     }
@@ -363,12 +368,12 @@ pub(crate) fn quiet_for_callee(
 
 /// The checks of a call to someone else that need no clock: a real number that is not the
 /// owner's or Cataly's own, instructions long enough to say what the call is for, calls to
-/// others not turned off.
+/// others not turned off. Return the exact E.164 number checked for approval and dialling.
 pub(crate) fn check_callee(
     settings: &PhoneSettings,
     number: &str,
     purpose: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if settings.others_daily_calls == 0 {
         return Err("calls to other people are off (others_daily_calls = 0)".into());
     }
@@ -391,25 +396,24 @@ pub(crate) fn check_callee(
                 .into(),
         );
     }
-    Ok(())
+    Ok(number)
+}
+
+fn control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 fn normalized_number(number: &str) -> String {
+    // A copied international number can have a left-to-right wrapper. Never
+    // erase an override or other control that can change the visible digit order.
+    let number = number.trim().trim_matches(['\u{200e}', '\u{200f}']);
+    let number = number
+        .strip_prefix('\u{202a}')
+        .and_then(|n| n.strip_suffix('\u{202c}'))
+        .unwrap_or(number);
     number
         .chars()
-        .filter(|c| {
-            !c.is_whitespace()
-                && !matches!(
-                    *c,
-                    '-' | '('
-                        | ')'
-                        | '.'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
+        .filter(|c| !matches!(*c, '-' | '(' | ')' | '.') && (!c.is_whitespace() || control(*c)))
         .collect()
 }
 
@@ -419,15 +423,17 @@ const OTHER_APPROVAL: &str = "Ask the owner to write `APPROVE PHONE <number>: <e
 fn approves_call(text: &str, number: &str, purpose: &str) -> bool {
     // The relay keeps a prefix of at most 500 UTF-16 units. A clipped prefix can contain
     // 499 units if the next character takes two; do not mistake either for a whole approval.
-    if text.encode_utf16().count() >= 499 || text.contains(['\r', '\n']) {
+    if text.encode_utf16().count() >= 499 || text.contains(control) {
         return false;
     }
     text.trim()
         .strip_prefix("APPROVE PHONE ")
         .and_then(|approval| approval.split_once(':'))
         .is_some_and(|(approved_number, approved_purpose)| {
-            normalized_number(approved_number) == normalized_number(number)
-                && approved_purpose.trim() == purpose.trim()
+            normalized_number(approved_number) == number
+                && approved_purpose.trim() == purpose
+                && !purpose
+                    .contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         })
 }
 
@@ -443,13 +449,12 @@ async fn call_other(
         return Err(OTHER_APPROVAL.into());
     }
     let word = super::owner::original_word(&hub.store, input).await?;
-    let number = normalized_number(number);
     let purpose = p::QUESTION.need(input, 2000, false)?;
-    check_callee(settings, &number, purpose)?;
+    let number = check_callee(settings, number, purpose)?;
     if !approves_call(&word.text, &number, purpose) {
         return Err(OTHER_APPROVAL.into());
     }
-    let tz = callee_zone(settings, &number, p::ZONE.text(input))?;
+    let tz = callee_zone(settings, &number, given_zone(input)?)?;
     let at = jiff::Zoned::now().with_time_zone(tz);
     if let Err(next) = quiet_for_callee(settings, &at) {
         return Err(format!(
@@ -1064,22 +1069,20 @@ fn write_secret(path: &std::path::Path, text: &str) -> Result<(), String> {
 
 /// The windows of one hours list, checked.
 fn windows(name: &str, lines: &[String]) -> Result<String, String> {
-    let trimmed: Vec<String> = lines
-        .iter()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
-    for line in &trimmed {
-        Window::parse(line).map_err(|e| format!("{name}: {line}: {e}"))?;
+    let mut checked = Vec::with_capacity(lines.len());
+    for line in lines {
+        let window = Window::parse(line).map_err(|e| format!("{name}: {line}: {e}"))?;
+        // Older releases require a space before the span and no spaces around its dash.
+        checked.push(window.text());
     }
-    Ok(crate::config::file::string_list(&trimmed))
+    Ok(crate::config::file::string_list(&checked))
 }
 
 /// `phone.setup`: on the owner's word, saves what he gave and reports what is still missing.
 #[allow(clippy::too_many_lines)]
 async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
     let word = super::owner::word(&hub.store, input).await?;
+    let given_zone = given_zone(input)?;
     let config = hub.config();
     let s = &config.phone.settings;
     let file = hub.paths.config_file.clone();
@@ -1152,7 +1155,7 @@ async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
             keys.push((key, crate::config::file::string_list(&param.list(input))));
         }
     }
-    if let Some(z) = p::ZONE.text(input) {
+    if let Some(z) = given_zone {
         jiff::tz::TimeZone::get(z).map_err(|_| format!("zone: {z} is not an IANA time zone"))?;
         keys.push(("zone", crate::config::file::toml_string(z)));
     }
@@ -1251,7 +1254,8 @@ async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
         "phone is not set up: run the setup with the owner (phone.status shows what is missing)"
             .to_string()
     })?;
-    if let Some(number) = p::NUMBER.text(input) {
+    if p::NUMBER.raw(input).is_some() {
+        let number = p::NUMBER.some(input)?;
         return call_other(hub, &config, settings, input, number).await;
     }
     let ask = Ask {
@@ -1593,8 +1597,9 @@ mod tests {
             callee_zone(&s, "+15555550199", Some(" Europe/London ")).unwrap(),
             jiff::tz::TimeZone::get("Europe/London").unwrap()
         );
+        assert!(callee_zone(&s, "+1 (555) 555-0199", Some("   ")).is_err());
         assert_eq!(
-            callee_zone(&s, "+1 (555) 555-0199", Some("   ")).unwrap(),
+            callee_zone(&s, "+1 (555) 555-0199", None).unwrap(),
             zone(&s)
         );
 
@@ -1602,20 +1607,19 @@ mod tests {
         assert!(check_callee(&s, "+1 (555) 555-0101", "confirm appointment").is_err());
         assert!(check_callee(&s, "+1 (555) 555-0199", "confirm appointment").is_ok());
 
+        let dial = check_callee(&s, "+82 10-0000-0199", "confirm delivery").unwrap();
+        assert_eq!(dial, "+821000000199");
         assert!(approves_call(
             "APPROVE PHONE \u{202a}+82\u{00a0}10.0000.0199\u{202c}: confirm delivery",
-            "+82 10-0000-0199",
-            " confirm delivery "
+            &dial,
+            "confirm delivery"
         ));
 
         assert_eq!(
-            windows(
-                "call_hours",
-                &[" mon-fri 09:00-18:00 ".into(), "   ".into()]
-            )
-            .unwrap(),
-            crate::config::file::string_list(&["mon-fri 09:00-18:00".to_string()])
+            windows("call_hours", &[" mon-fri 09:00-18:00 ".into()]).unwrap(),
+            crate::config::file::string_list(&["mon,tue,wed,thu,fri 09:00-18:00"])
         );
+        assert!(windows("call_hours", &["   ".into()]).is_err());
         assert_eq!(carrier_provider(" Twilio ").as_deref(), Ok("twilio"));
         assert_eq!(
             carrier_provider(" KoreaAITel ").as_deref(),
