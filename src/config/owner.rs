@@ -336,12 +336,19 @@ fn repo_name(text: &str) -> Option<String> {
     (ok(owner) && ok(name)).then(|| text.to_ascii_lowercase())
 }
 
-fn git_ref_ok(text: &str) -> bool {
-    !text.is_empty()
+/// A literal branch for `HEAD:refs/heads/<branch>`, not a revision or refspec pattern.
+fn branch_ok(text: &str) -> bool {
+    text != "HEAD"
         && !text.starts_with('-')
-        && !matches!(text, "." | "..")
+        && !text.ends_with('.')
         && !text.contains("..")
-        && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !text.contains("@{")
+        && !text.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
+        && !text.chars().any(char::is_control)
+        // Git reserves the literal byte suffix `.lock`, not `.LOCK`.
+        && text.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && !part.as_bytes().ends_with(b".lock")
+        })
 }
 
 fn github(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Github {
@@ -409,22 +416,21 @@ fn backup(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Backup> 
     };
     let name = single_line("name");
     let email = single_line("email");
-    let remote = match s.string(errors, "remote") {
-        Some(r) if !git_ref_ok(r.trim()) => {
-            errors.push(s.error("remote", "expected a Git remote name or URL"));
-            "origin".to_string()
-        }
-        Some(r) => r.trim().to_string(),
-        None => "origin".to_string(),
-    };
-    let branch = match s.string(errors, "branch") {
-        Some(b) if !git_ref_ok(b.trim()) => {
-            errors.push(s.error("branch", "expected a Git branch name"));
-            "main".to_string()
-        }
-        Some(b) => b.trim().to_string(),
-        None => "main".to_string(),
-    };
+    // Git takes the remote as one argument. Paths and URLs can contain spaces and `..`.
+    let remote = s.string(errors, "remote").unwrap_or("origin");
+    if remote.trim().is_empty()
+        || remote.trim_start().starts_with('-')
+        || remote.chars().any(char::is_control)
+    {
+        errors.push(s.error("remote", "expected a Git remote name, path or URL"));
+    }
+    let branch = s
+        .string(errors, "branch")
+        .unwrap_or("main")
+        .trim_matches(' ');
+    if !branch_ok(branch) {
+        errors.push(s.error("branch", "expected a Git branch name"));
+    }
     let mut patterns = Vec::new();
     for (i, p) in s
         .strings(errors, "patterns")
@@ -446,8 +452,8 @@ fn backup(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Backup> 
     let max_mib = s.integer(errors, "max_file_mib", 1, 4096).unwrap_or(50);
     Some(Backup {
         dir: dir?,
-        remote,
-        branch,
+        remote: remote.to_string(),
+        branch: branch.to_string(),
         name: name?,
         email: email?,
         patterns,
@@ -487,6 +493,11 @@ fn health(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Health {
 
 fn items(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Items> {
     let argv = s.argv(errors, "argv");
+    if let Some([command, ..]) = argv.as_deref()
+        && command.trim().is_empty()
+    {
+        errors.push(s.error("argv", "expected a non-blank command"));
+    }
     let cwd = if let Some(cwd) = s.string(errors, "cwd") {
         PathBuf::from(cwd)
     } else {
