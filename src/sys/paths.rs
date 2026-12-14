@@ -1,6 +1,6 @@
 //! Where Cataly keeps its files (DESIGN 11.2 and 8).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -67,7 +67,7 @@ impl Paths {
         #[cfg(windows)] _uid: u32,
     ) -> Result<Self, PathError> {
         let absolute = |key: &str| get(key).map(PathBuf::from).filter(|p| p.is_absolute());
-        let socket_override = absolute("CATALY_SOCKET");
+        let socket_override = get("CATALY_SOCKET").and_then(|v| valid_socket_override(&v));
         #[cfg(unix)]
         let (config_file, state_dir, runtime_dir) = {
             let home = absolute("HOME").ok_or(PathError::NoHome)?;
@@ -178,6 +178,31 @@ fn socket_fits(dir: &Path) -> bool {
     dir.join("hub.sock").as_os_str().len() <= SOCKET_PATH_MAX
 }
 
+fn valid_socket_override(raw: &OsStr) -> Option<PathBuf> {
+    let bytes = raw.as_encoded_bytes();
+    let last_segment = bytes
+        .rsplit(|b| *b == b'/' || (cfg!(windows) && *b == b'\\'))
+        .next()?;
+    if last_segment.is_empty() || last_segment == b"." || last_segment == b".." {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || !matches!(
+            path.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        )
+        || path.parent().is_none_or(|dir| dir.as_os_str().is_empty())
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    if path.as_os_str().len() > SOCKET_PATH_MAX {
+        return None;
+    }
+    Some(path)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -246,6 +271,28 @@ mod tests {
         let relative =
             Paths::resolve(env(&[("HOME", "/h"), ("CATALY_SOCKET", "x.sock")]), 7).unwrap();
         assert_eq!(relative.socket, PathBuf::from("/tmp/cataly-7/hub.sock"));
+        let long_sock = format!("/{}/hub.sock", "x".repeat(120));
+        for invalid in ["/", "/tmp/.", "/tmp/..", "/run/hub/", long_sock.as_str()] {
+            let fallback = Paths::resolve(
+                env(&[
+                    ("HOME", "/h"),
+                    ("XDG_RUNTIME_DIR", "/run/user/7"),
+                    ("CATALY_SOCKET", invalid),
+                ]),
+                7,
+            )
+            .unwrap();
+            assert_eq!(
+                fallback.socket,
+                PathBuf::from("/run/user/7/cataly/hub.sock"),
+                "{invalid}"
+            );
+            assert_eq!(
+                fallback.runtime_dir,
+                PathBuf::from("/run/user/7/cataly"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
