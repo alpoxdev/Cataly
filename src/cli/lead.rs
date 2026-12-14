@@ -17,7 +17,7 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(150);
 
 pub(super) fn text(v: &Value, key: &str) -> String {
     match v.get(key) {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => clean_line(s),
         Some(Value::Null) | None => "-".into(),
         Some(other) => other.to_string(),
     }
@@ -114,10 +114,7 @@ fn view_lines(v: &Value) -> Vec<String> {
             } else {
                 "back at its next turn"
             };
-            lines.push(format!(
-                "fallback {}; {back}",
-                clean_line(&text(f, "reason"))
-            ));
+            lines.push(format!("fallback {}; {back}", text(f, "reason")));
         }
         if let Some(q) = s.get("quota_blocked").and_then(Value::as_str) {
             lines.push(format!("quota    blocked: {}", clean_line(q)));
@@ -158,9 +155,19 @@ fn view_lines(v: &Value) -> Vec<String> {
     lines
 }
 
-/// The model check, the startup evidence and, while held, what the owner was told.
+/// The model recovery or check, startup evidence and, while held, what the owner was told.
 fn startup_lines(v: &Value, lines: &mut Vec<String>) {
-    if let Some(check) = v.get("model_check").and_then(Value::as_str) {
+    if let Some(reason) = v
+        .get("session")
+        .and_then(|s| s.get("reason"))
+        .and_then(Value::as_str)
+        && reason
+            .split_whitespace()
+            .any(|word| crate::host::model::Recovery::parse(word).is_some())
+    {
+        lines.push(format!("model    {}", clean_line(reason)));
+        lines.push("         Use: cataly chat model <recovery-selector>".into());
+    } else if let Some(check) = v.get("model_check").and_then(Value::as_str) {
         lines.push(format!(
             "model    check: {}; it keeps working",
             clean_line(check)
@@ -186,7 +193,7 @@ fn startup_lines(v: &Value, lines: &mut Vec<String>) {
 fn tools_line(report: &crate::proto::ToolCapabilities) -> String {
     let names = report.nonstock.join(", ");
     let names = if names.is_empty() { "none" } else { &names };
-    format!("tools    {}: non-stock {names}", report.session)
+    clean_line(&format!("tools    {}: non-stock {names}", report.session))
 }
 
 /// The same session inventory line in both `status` and `chat status`.
@@ -217,14 +224,14 @@ pub(super) fn print_relay(relay: &str, v: &Value) {
 
 fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
     let mut lines = Vec::new();
-    let h = v.get("health").cloned().unwrap_or(Value::Null);
+    let h = v.get("health").unwrap_or(&Value::Null);
     let reason = h
         .get("reason")
         .and_then(Value::as_str)
         .map_or_else(String::new, |r| format!(" ({})", clean_line(r)));
     lines.push(format!(
         "{relay:<8} {}{reason}, {}",
-        text(&h, "state"),
+        text(h, "state"),
         if v.get("healthy") == Some(&Value::Bool(true)) {
             "healthy"
         } else {
@@ -233,26 +240,26 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
     ));
     lines.push(format!(
         "bot      {} for owner {}, buttons {}",
-        text(&h, "bot"),
-        text(&h, "owner"),
+        text(h, "bot"),
+        text(h, "owner"),
         if h.get("buttons") == Some(&Value::Bool(true)) {
             "on"
         } else {
             "off"
         }
     ));
-    let c = v.get("counts").cloned().unwrap_or(Value::Null);
+    let c = v.get("counts").unwrap_or(&Value::Null);
     lines.push(format!(
         "rooms    {} watched, {} followed threads, {} held",
-        text(&c, "rooms"),
-        text(&h, "followed_threads"),
-        text(&c, "held")
+        text(c, "rooms"),
+        text(h, "followed_threads"),
+        text(c, "held")
     ));
     lines.push(format!(
         "queue    {} waiting, {} answers to post, {} owed replies open",
-        text(&c, "queued"),
-        text(&c, "answers_waiting"),
-        text(&c, "owed_open")
+        text(c, "queued"),
+        text(c, "answers_waiting"),
+        text(c, "owed_open")
     ));
     for held in v
         .get("held")
@@ -263,7 +270,7 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
         lines.push(format!(
             "held     room {}: {}",
             text(held, "room"),
-            clean_line(&text(held, "reason"))
+            text(held, "reason")
         ));
     }
     if let Some(lag) = v.get("receive_lag").filter(|l| !l.is_null()) {
@@ -486,7 +493,7 @@ mod tests {
             "startup": ["boot\x1b[2Jline"],
             "session": {
                 "session_id": "s1",
-                "session_file": "f1",
+                "session_file": "f1\n\x1b[2J",
                 "status": "ready",
                 "model": "gpt-5",
                 "quota_blocked": "limit\nnewline",
@@ -511,7 +518,7 @@ mod tests {
                 "health": {
                     "state": "down",
                     "reason": "bad\ntoken\x1b",
-                    "bot": "cataly",
+                    "bot": "cataly\x1b[31m",
                     "owner": "me",
                     "buttons": true,
                     "followed_threads": 0,
