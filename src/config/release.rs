@@ -126,9 +126,24 @@ pub(super) fn parse(
             }
         }
         if let Some(names) = u.strings(errors, "destinations") {
-            // Names are checked against `[destinations]` once that table is read.
-            update.destinations =
-                Some(names.into_iter().filter(|n| n != LOG_DESTINATION).collect());
+            let mut dedup = Vec::new();
+            let mut has_empty = false;
+            for name in names {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    has_empty = true;
+                } else if trimmed != LOG_DESTINATION
+                    && !dedup.iter().any(|existing| existing == trimmed)
+                {
+                    dedup.push(trimmed.to_string());
+                }
+            }
+            if has_empty {
+                errors.push(u.error("destinations", "destination name cannot be empty"));
+            } else {
+                // Names are checked against `[destinations]` once that table is read.
+                update.destinations = Some(dedup);
+            }
         }
         u.finish(errors);
     }
@@ -149,5 +164,18 @@ mod tests {
         .unwrap();
         assert!(!c.update.check);
         assert!(config::parse("[update]\napi_base = \"https://api.github.com\"\n").is_err());
+        let dedup = config::parse(
+            "[destinations.ops]\nkind = \"discord\"\nchannel = \"100000000000000012\"\n\
+             [update]\ndestinations = [\" ops \", \"ops\", \"log\"]\n",
+        )
+        .unwrap();
+        assert_eq!(dedup.update.destinations, Some(vec!["ops".to_string()]));
+        let empty = config::parse("[update]\ndestinations = [\"   \"]\n").unwrap_err();
+        assert!(
+            empty
+                .iter()
+                .any(|e| e.path == "update.destinations" && e.message.contains("empty")),
+            "{empty:?}"
+        );
     }
 }
