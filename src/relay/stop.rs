@@ -59,7 +59,7 @@ impl Refusal {
             Self::Idle => "nothing running".into(),
             Self::Newer => "the turn running started after the stop was sent".into(),
             Self::Unconfirmed => "stop unconfirmed".into(),
-            Self::Session(why) => secrets::mask(why).into_owned(),
+            Self::Session(why) => secrets::mask_all(why),
         }
     }
 }
@@ -118,11 +118,11 @@ pub(crate) fn reply(work: Option<&str>, outcome: &Result<(), Refusal>, english: 
         (Err(Refusal::Unconfirmed), false) => {
             format!("{who}에 멈춤을 보냈지만 턴이 끝났는지 OMP가 확인해 주지 않았습니다.")
         }
-        (Err(Refusal::Session(why)), true) => {
-            format!("Nothing stopped ({who}): {}", secrets::mask(why))
+        (Err(reason @ Refusal::Session(_)), true) => {
+            format!("Nothing stopped ({who}): {}", reason.why())
         }
-        (Err(Refusal::Session(why)), false) => {
-            format!("멈추지 않았습니다({who}): {}", secrets::mask(why))
+        (Err(reason @ Refusal::Session(_)), false) => {
+            format!("멈추지 않았습니다({who}): {}", reason.why())
         }
     }
 }
