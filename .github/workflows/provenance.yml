@@ -1,29 +1,33 @@
 name: provenance
 
-# Keeps what enters Cataly within docs/provenance.md ("How new code stays clean"): no history from
-# another project and no names or record keys of a project Cataly takes nothing from. The logic is
-# scripts/provenance-check.sh.
+# Keeps what enters Cataly within docs/provenance.md ("How new code stays clean"):
+# no unrelated history from another project and no excluded names or record keys.
+# The logic lives in scripts/provenance-check.sh.
 
 on:
   pull_request:
+    branches: [dev, main]
     types: [opened, synchronize, reopened]
   push:
-    branches: [main]
+    branches: [dev, main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: provenance-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: provenance-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 jobs:
   provenance:
     name: provenance
-    # Not in a fork unless it sets FORK_CI to `on` (see ci.yml). A pull request from a fork into
-    # vntrevx/Cataly runs here, in this repository, so the required check still runs for it.
-    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
-    runs-on: ubuntu-latest
+    if: vars.CI_DISABLED != 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

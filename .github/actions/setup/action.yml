@@ -1,104 +1,61 @@
 name: setup
 description: >
-  The Rust toolchain from rust-toolchain.toml, the Cargo cache (per OS, CPU, target and Cargo.lock)
-  and, unless bun is false, Bun with its package cache (per OS, CPU and extension/bun.lock). Every
-  workflow job that builds Cataly runs this after actions/checkout. On a self-hosted runner the
-  Cargo cache is a target folder kept on that machine instead (see below).
+  Install the Rust toolchain from rust-toolchain.toml, configure quota-safe Cargo caching
+  (saved only on first-attempt pushes to main or dev, restored everywhere), and optionally
+  install Bun with its package cache. Every workflow job that builds or tests Cataly runs
+  this composite action after actions/checkout.
 
 inputs:
   target:
-    description: The release target this job builds (linux-x64, linux-arm64, darwin-arm64, darwin-x64, windows-x64).
+    description: Release target this job builds (linux-x64, linux-arm64, darwin-arm64, darwin-x64, windows-x64).
     required: true
   variant:
-    description: Set by jobs of one name that build differently (`voice`); added to the cache key.
+    description: Optional job variant suffix (for example voice or quality) added to the cache key.
     default: ""
   bun:
-    description: Whether the job needs Bun.
+    description: Whether this job needs Bun.
     default: "true"
+  save_cache:
+    description: Set to false to disable writing to the Cargo cache even on main/dev pushes.
+    default: "auto"
 
 runs:
   using: composite
   steps:
-    - if: runner.environment != 'self-hosted'
-      name: Toolchain (rust-toolchain.toml)
+    - name: Install Rust toolchain from rust-toolchain.toml
       shell: bash
-      run: rustup show active-toolchain || rustup toolchain install
+      run: |
+        set -euo pipefail
+        rustup show active-toolchain || rustup toolchain install
+        rustc -vV
+        cargo -V
+
     - if: runner.os == 'Windows'
-      name: Require native Windows x64 MSVC
+      name: Require native Windows x64 MSVC host
       shell: bash
       run: |
-        rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
-    # Several runners share the machine's rustup; one installs at a time.
-    - if: runner.environment == 'self-hosted'
-      name: Toolchain (rust-toolchain.toml), one runner at a time
-      shell: bash
-      run: |
-        mkdir -p "$HOME/.cache/cataly-ci"
-        flock "$HOME/.cache/cataly-ci/rustup.lock" sh -c 'rustup show active-toolchain || rustup toolchain install'
-    # Downloaded crates and compiled dependencies only (the workspace's own crates are always
-    # rebuilt); every build and test step runs as it would without the cache. The action keys on
-    # the job, the OS, the CPU, rustc and Cargo.lock; the target and variant are added here.
-    - if: runner.environment != 'self-hosted'
+        set -euo pipefail
+        host_info="$(rustc -vV | tr -d '\r')"
+        grep -qx 'host: x86_64-pc-windows-msvc' <<< "$host_info"
+
+    - name: Restore and save Cargo cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         key: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
-    # A self-hosted runner keeps `target` on its own disk: one folder per runner, then per job,
-    # target, variant, and Cargo.lock with rust-toolchain.toml, so the runners sharing the machine
-    # never share a folder, and a runner runs one job at a time in it. Every branch builds in the
-    # same folder: Cargo's fingerprints rebuild what a branch changed, as on a developer's machine,
-    # and a new branch starts from the dependencies already built (a folder per branch started every
-    # new branch, and every runner's first job on it, from nothing: 390-490 crates). Cargo builds
-    # into it by its real path (CARGO_TARGET_DIR): a test binary and the `cataly` it starts see one
-    # path, as tests compare `current_exe` with CARGO_BIN_EXE_cataly; a folder is never copied or
-    # moved, since its binaries hold that path. `target` in the checkout is a link to it for the
-    # workflow's own `target/release/cataly` (checkout's clean removes the link, not the folder);
-    # ~/.cargo keeps the downloaded crates. A runner keeps its 5 most recently used folders (build,
-    # build with voice and cargo deny, with room for a changed Cargo.lock); folders unused for 7
-    # days go; and while less than 16 GiB is free, the least recently used folders go first, never
-    # another runner's folder used in the last 3 hours (its job may be in it). 16 GiB is what three
-    # jobs starting together after a Cargo.lock change fill (a build with voice reaches 4.8 GiB, a
-    # build 4.0 GiB), with the test runs writing to /tmp beside them. A higher floor evicted the
-    # folders the next jobs needed: the system takes 17 GiB of the cue machine's 72 GiB disk and
-    # each runner's two build folders 8.8 GiB, so with a 30 GiB floor most jobs started from nothing.
-    - if: runner.environment == 'self-hosted'
-      name: Target folder kept on the self-hosted runner
-      shell: bash
-      env:
-        TARGET: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
-        BRANCH: ${{ github.head_ref || github.ref_name }}
-      run: |
-        set -euo pipefail
-        root="$HOME/.cache/cataly-ci/targets"
-        slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
-        lock=$(cat Cargo.lock rust-toolchain.toml | sha256sum | cut -c1-12)
-        dir="$root/$(slug "$RUNNER_NAME")/$GITHUB_JOB-$TARGET-$lock"
-        mkdir -p "$dir"
-        mine=$(dirname "$dir")
-        touch "$dir" "$mine"
-        find "$mine" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d ' ' -f 2- |
-          while read -r old; do echo "keeping 5 folders per runner: removing $old"; rm -rf "$old"; done
-        find "$root" -mindepth 2 -maxdepth 2 -type d -mtime +7 -exec rm -rf {} +
-        low() { df -Pk "$root" | awk 'NR == 2 { exit !($4 < 16 * 1024 * 1024) }'; }
-        while low; do
-          oldest=$( { find "$mine" -mindepth 1 -maxdepth 1 -type d ! -path "$dir" -printf '%T@ %p\n'
-            find "$root" -mindepth 2 -maxdepth 2 -type d ! -path "$mine/*" -mmin +180 -printf '%T@ %p\n'; } |
-            sort -n | head -n 1 | cut -d ' ' -f 2-)
-          [ -n "$oldest" ] || break
-          echo "less than 16 GiB free: removing $oldest"
-          rm -rf "$oldest"
-        done
-        dir=$(cd "$dir" && pwd -P)
-        echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-        rm -rf target
-        ln -s "$dir" target
-        echo "target -> $dir ($(df -Ph "$root" | awk 'NR == 2 { print $4 }') free)"
+        cache-on-failure: "false"
+        save-if: ${{ inputs.save_cache != 'false' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.run_attempt == '1' }}
+
     - if: inputs.bun == 'true'
+      name: Set up Bun
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
-        bun-version: 1.4.0
-    # The self-hosted runner keeps Bun's package cache on its disk.
-    - if: inputs.bun == 'true' && runner.environment != 'self-hosted'
+        bun-version: 1.4.5
+
+    - if: inputs.bun == 'true'
+      name: Cache Bun packages
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.bun/install/cache
         key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('extension/bun.lock') }}
+        restore-keys: |
+          bun-${{ runner.os }}-${{ runner.arch }}-

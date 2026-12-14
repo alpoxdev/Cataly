@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Cataly documentation & website
+    url: https://cataly.dev/
+    about: Read installation guides, architecture overview, and configuration references.
+  - name: Security policy (SECURITY.md)
+    url: https://cataly.dev/
+    about: Do not open public issues for security bugs. Use GitHub Security -> Advisories -> Report a vulnerability in this repository.

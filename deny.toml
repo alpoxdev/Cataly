@@ -9,6 +9,7 @@ all-features = true
 # openmls_rust_crypto 0.5, which pins hpke-rs 0.6 and p256/elliptic-curve 0.13. Drop an ignore as
 # soon as davey moves to fixed versions.
 [advisories]
+unmaintained = "workspace"
 ignore = [
     # audiopus_sys is unmaintained (its CMake files predate CMake 4). Cataly builds the bundled Opus
     # on every release target in CI; audiopus 0.3.0-rc.0 has no other sys crate. Not a vulnerability.
@@ -60,3 +61,17 @@ exceptions = [
 [licenses.private]
 # The workspace's own crates (`publish = false`).
 ignore = true
+
+[bans]
+# Multiple versions of transitive crates are controlled strictly by scripts/dependency-ceilings.
+multiple-versions = "allow"
+# Every external dependency in workspace manifests must pin a version range; allow internal workspace path deps.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+

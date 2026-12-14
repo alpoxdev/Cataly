@@ -68,7 +68,15 @@ fn main_run(status: &str, conclusion: Option<&str>) -> Value {
 
 fn full_jobs() -> Vec<Value> {
     let passed = |name: &str| json!({"name": name, "conclusion": "success"});
-    let mut jobs = vec![passed("targets"), passed("cargo deny")];
+    let mut jobs = vec![
+        passed("targets"),
+        passed("quality"),
+        passed("cargo deny"),
+        passed("workflow lint"),
+        passed("powershell syntax"),
+        passed("docs"),
+        passed("CI Required"),
+    ];
     for target in [
         "linux-x64",
         "linux-arm64",

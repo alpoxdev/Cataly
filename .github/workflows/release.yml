@@ -1,85 +1,192 @@
 name: release
 
-# Releases come only from here (DESIGN 11.4; IR req. 41-48): a pushed tag v<version> whose commit is
-# on main. The four required platforms must pass CI on that exact commit (main push or dispatch).
-# Intel Mac CI is optional, but its signed release artifact is still required.
-# Then each target builds twice on its native runner, the two
-# binaries must be identical, and the job uploads the binary and its notices as the artifact
-# binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
-# The Windows artifact also contains the native graphical Setup and reports its digest separately.
-# macOS builds must be Developer ID signed and notarized after the reproducibility check.
-# The signing script permits a one-time exception for v0.2.19 without Apple credentials.
-# The owner keeps the separate checksum signing key on his machine and runs
-# `sh scripts/publish.sh <version>`, which checks
-# this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.
+# Reproducible cross-platform release pipeline (DESIGN 11.4).
 #
-# The owner provides, once:
-#   variable CATALY_RELEASE_KEY  the release public key, 64 hex digits; compiled into the binary and
-#                                printed in install.sh
-# To preserve macOS privacy grants across releases: variable CATALY_MACOS_TEAM_ID and secrets
-# CATALY_MACOS_CERTIFICATE (base64 PKCS#12) and CATALY_MACOS_CERTIFICATE_PASSWORD.
-# For notarization: secrets CATALY_MACOS_NOTARY_KEY (base64 App Store Connect team .p8),
-# CATALY_MACOS_NOTARY_KEY_ID and CATALY_MACOS_NOTARY_ISSUER_ID.
+# Entry points:
+#   - push tag `v*`: full production release pipeline on main after exact-commit CI passed.
+#   - workflow_call: called by release-tag.yml right after creating a verified tag.
+#   - workflow_dispatch: defaults to package_only=true (dry-run 5-platform build and artifact
+#     verification with zero signing secrets required and no GitHub Release created).
+#
+# Signing slots (all optional until *_SIGNING_REQUIRED='true'; see docs/ci-and-releasing.md):
+#   1. Ed25519 manifest signing: vars.CATALY_RELEASE_KEY (64 hex pubkey) +
+#      secrets.CATALY_RELEASE_SIGNING_KEY (PEM private key) + vars.RELEASE_SIGNING_REQUIRED.
+#      If the private key secret is absent, the GitHub Release stays as a Draft.
+#   2. macOS Developer ID & Apple notarization: vars.CATALY_MACOS_TEAM_ID,
+#      secrets.CATALY_MACOS_CERTIFICATE, secrets.CATALY_MACOS_CERTIFICATE_PASSWORD,
+#      secrets.CATALY_MACOS_NOTARY_KEY, secrets.CATALY_MACOS_NOTARY_KEY_ID,
+#      secrets.CATALY_MACOS_NOTARY_ISSUER_ID, vars.MACOS_SIGNING_REQUIRED.
+#   3. Windows Authenticode (Azure Artifact Signing OIDC): secrets.AZURE_CLIENT_ID,
+#      secrets.AZURE_TENANT_ID, secrets.AZURE_SUBSCRIPTION_ID, vars.WINDOWS_SIGNING_ENDPOINT,
+#      vars.WINDOWS_SIGNING_ACCOUNT, vars.WINDOWS_SIGNING_CERTIFICATE_PROFILE,
+#      vars.WINDOWS_SIGNING_REQUIRED.
 
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag created by release-tag.yml (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+      package_only:
+        description: Build and verify artifacts only without signing or publishing
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (optional when package_only=true)
+        required: false
+        type: string
+      package_only:
+        description: Build and verify all five targets without signing or creating a release
+        required: false
+        default: true
+        type: boolean
 
 permissions:
+  actions: read
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
-# Forks: nothing runs in a fork unless it sets the repository variable FORK_CI to `on` (see ci.yml);
-# every job here waits on `gate`.
 jobs:
   gate:
     name: tag, ancestry and required CI
-    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    if: vars.CI_DISABLED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
     outputs:
       version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      tag_sha: ${{ steps.check.outputs.tag_sha }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      package_only: ${{ steps.check.outputs.package_only }}
+      release_key_ready: ${{ steps.check.outputs.release_key_ready }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+
       - id: check
-        name: Tag equals v + package version; commit is on main; release key set
+        name: Validate tag, package version, ancestry and release key
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PACKAGE_ONLY_INPUT: ${{ inputs.package_only }}
           RELEASE_KEY: ${{ vars.CATALY_RELEASE_KEY }}
+          SIGNING_REQUIRED: ${{ vars.RELEASE_SIGNING_REQUIRED }}
         run: |
           set -euo pipefail
-          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME is not v$version"; exit 1; }
+          emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+
+          package_only="false"
+          if [ "$PACKAGE_ONLY_INPUT" = "true" ]; then
+            package_only="true"
+          fi
+
+          version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not parse package version from Cargo.toml"
+            exit 1
+          fi
+
+          if [ "$package_only" = "true" ]; then
+            tag="v$version"
+            tag_sha="$GITHUB_SHA"
+            prerelease="false"
+            if [[ "$version" == *-* ]]; then prerelease="true"; fi
+            emit version "$version"
+            emit tag "$tag"
+            emit tag_sha "$tag_sha"
+            emit prerelease "$prerelease"
+            emit package_only true
+            emit release_key_ready false
+            echo "::notice::package_only dry run for $tag at $tag_sha (no signing, no release)."
+            exit 0
+          fi
+
+          tag="$RELEASE_TAG"
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::Tag '$tag' does not match Cargo.toml version 'v$version'"
+            exit 1
+          fi
+          tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
           git fetch origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "the tagged commit is not on main"; exit 1; }
-          echo "$RELEASE_KEY" | grep -Eq '^[0-9a-f]{64}$' || { echo "repository variable CATALY_RELEASE_KEY is not 64 hex digits"; exit 1; }
-          grep -Fxq "RELEASE_KEY=\"$RELEASE_KEY\"" install.sh
-          grep -Fxq "\$ReleaseKey = '$RELEASE_KEY'" install.ps1
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          git merge-base --is-ancestor "$tag_sha" origin/main || {
+            echo "::error::Tagged commit $tag_sha is not on origin/main"
+            exit 1
+          }
+
+          release_key_ready="false"
+          if [ -n "$RELEASE_KEY" ]; then
+            if ! grep -Eq '^[0-9a-f]{64}$' <<< "$RELEASE_KEY"; then
+              echo "::error::Repository variable CATALY_RELEASE_KEY must be 64 lowercase hex digits"
+              exit 1
+            fi
+            grep -Fxq "RELEASE_KEY=\"$RELEASE_KEY\"" install.sh || {
+              echo "::error::install.sh RELEASE_KEY does not match repository variable CATALY_RELEASE_KEY"
+              exit 1
+            }
+            grep -Fxq "\$ReleaseKey = '$RELEASE_KEY'" install.ps1 || {
+              echo "::error::install.ps1 \$ReleaseKey does not match repository variable CATALY_RELEASE_KEY"
+              exit 1
+            }
+            release_key_ready="true"
+          elif [ "$SIGNING_REQUIRED" = "true" ]; then
+            echo "::error::RELEASE_SIGNING_REQUIRED is true, but CATALY_RELEASE_KEY is not set. See docs/ci-and-releasing.md."
+            exit 1
+          else
+            echo "::notice::CATALY_RELEASE_KEY is not configured; release will remain a Draft without Ed25519 signing. See docs/ci-and-releasing.md."
+          fi
+
+          prerelease="false"
+          if [[ "$version" == *-* ]]; then prerelease="true"; fi
+
+          emit version "$version"
+          emit tag "$tag"
+          emit tag_sha "$tag_sha"
+          emit prerelease "$prerelease"
+          emit package_only false
+          emit release_key_ready "$release_key_ready"
 
       - name: Require passing release checks on the tagged commit
+        if: steps.check.outputs.package_only != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_SHA: ${{ steps.check.outputs.tag_sha }}
+          GITHUB_REF_NAME: ${{ steps.check.outputs.tag }}
         run: bash scripts/release-ci.sh
 
   build:
     name: build twice (${{ matrix.target }})
     needs: gate
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: linux-x64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             triple: x86_64-unknown-linux-musl
             format: "ELF 64-bit LSB.*x86-64"
           - target: linux-arm64
@@ -99,7 +206,10 @@ jobs:
             triple: x86_64-pc-windows-msvc
             exe: ".exe"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
     outputs:
       linux-x64: ${{ steps.hash.outputs.linux-x64 }}
       linux-arm64: ${{ steps.hash.outputs.linux-arm64 }}
@@ -107,25 +217,48 @@ jobs:
       darwin-x64: ${{ steps.hash.outputs.darwin-x64 }}
       windows-x64: ${{ steps.hash.outputs.windows-x64 }}
       windows-setup: ${{ steps.hash.outputs.windows-setup }}
+      windows-signed: ${{ steps.win_sign.outputs.enabled }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/ci-free-disk.sh
+
+      - name: Configure MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/msvc-dev-cmd
+        with:
+          arch: amd64
+
       - name: Toolchain (rust-toolchain.toml) and target
         shell: bash
         run: |
+          set -euo pipefail
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.triple }}
-          case "${{ matrix.target }}" in linux-*) sudo apt-get install -y musl-tools ;; esac
+          case "${{ matrix.target }}" in
+            linux-*) sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools ;;
+          esac
           if [ "$RUNNER_OS" = Windows ]; then
-            rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
+            host_info="$(rustc -vV | tr -d '\r')"
+            grep -qx 'host: x86_64-pc-windows-msvc' <<< "$host_info"
           fi
-      - name: Two builds in two fresh folders, compared byte for byte (IR req. 43-44)
+
+      - name: Two builds in two fresh folders, compared byte for byte
         shell: bash
         env:
-          CATALY_RELEASE_KEY: ${{ vars.CATALY_RELEASE_KEY }}
+          CATALY_RELEASE_KEY: ${{ needs.gate.outputs.package_only != 'true' && vars.CATALY_RELEASE_KEY || '' }}
+          TAG_SHA: ${{ needs.gate.outputs.tag_sha }}
         run: |
           set -euo pipefail
-          export CATALY_COMMIT="$GITHUB_SHA"
-          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export CATALY_COMMIT="$TAG_SHA"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$TAG_SHA")
           export SOURCE_DATE_EPOCH
           CARGO_HOME_REMAP="$(cd ~ && pwd)/.cargo"
           rustc_sysroot=$(rustc --print sysroot)
@@ -138,13 +271,12 @@ jobs:
             dir="$RUNNER_TEMP/build-$n"
             rm -rf "$dir"
             mkdir -p "$dir"
-            git archive HEAD | tar -x -C "$dir"
+            git archive "$TAG_SHA" | tar -x -C "$dir"
             ( cd "$dir"
               export CARGO_TARGET_DIR="$dir/target"
               if [ "$RUNNER_OS" = Windows ]; then
                 root=$(pwd -W)
                 export CARGO_TARGET_DIR="$root/target"
-                # Preserve each complete path as a single arg; remap both Windows spellings.
                 map_path() { printf '%s\x1f' "--remap-path-prefix=${1//\\//}=$2" \
                   "--remap-path-prefix=${1//\//\\}=$2"; }
                 CARGO_ENCODED_RUSTFLAGS=$(map_path "$root" /cataly
@@ -161,10 +293,13 @@ jobs:
           done
           cmp "$RUNNER_TEMP/cataly-1$exe" "$RUNNER_TEMP/cataly-2$exe"
           echo "reproducible: two builds are identical"
-      - name: Sign and notarize the macOS executable
+
+      - name: Sign and notarize macOS executable (or apply stable ad-hoc identity)
         if: runner.os == 'macOS'
         shell: bash
         env:
+          PACKAGE_ONLY: ${{ needs.gate.outputs.package_only }}
+          MACOS_SIGNING_REQUIRED: ${{ vars.MACOS_SIGNING_REQUIRED }}
           CATALY_MACOS_TEAM_ID: ${{ vars.CATALY_MACOS_TEAM_ID }}
           CATALY_MACOS_CERTIFICATE: ${{ secrets.CATALY_MACOS_CERTIFICATE }}
           CATALY_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.CATALY_MACOS_CERTIFICATE_PASSWORD }}
@@ -172,44 +307,129 @@ jobs:
           CATALY_MACOS_NOTARY_KEY_ID: ${{ secrets.CATALY_MACOS_NOTARY_KEY_ID }}
           CATALY_MACOS_NOTARY_ISSUER_ID: ${{ secrets.CATALY_MACOS_NOTARY_ISSUER_ID }}
         run: bash scripts/macos-code-sign.sh "$RUNNER_TEMP/cataly-1"
-      - name: Executable format and version report (IR req. 23, 44)
+
+      - name: Executable format and version report (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           b="$RUNNER_TEMP/cataly-1"
-          file "$b" | grep -Eq "${{ matrix.format }}"
+          file_desc="$(file "$b")"
+          grep -Eq "${{ matrix.format }}" <<< "$file_desc"
           "$b" version --json | tee "$RUNNER_TEMP/report.json"
           grep -q '"target":"${{ matrix.target }}"' "$RUNNER_TEMP/report.json"
           grep -q "\"version\":\"${{ needs.gate.outputs.version }}\"" "$RUNNER_TEMP/report.json"
           echo "binary bytes (${{ matrix.target }}): $(wc -c < "$b" | tr -d ' ')"
           mkdir -p out
           cp "$b" "out/cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
-      - name: Windows executable, runtime and version report (IR req. 23, 44)
+
+      - name: Windows executable, runtime and version report
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           VERSION: ${{ needs.gate.outputs.version }}
+          TAG_SHA: ${{ needs.gate.outputs.tag_sha }}
         run: |
           $binary = Join-Path $env:RUNNER_TEMP 'cataly-1.exe'
-          ./scripts/windows-smoke.ps1 -Binary $binary -Version $env:VERSION -Commit $env:GITHUB_SHA
-          New-Item -ItemType Directory -Path out | Out-Null
-          Copy-Item -LiteralPath $binary -Destination "out/cataly-${env:VERSION}-windows-x64"
-      - name: Build the tagged per-user Windows Setup
+          ./scripts/windows-smoke.ps1 -Binary $binary -Version $env:VERSION -Commit $env:TAG_SHA
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item -LiteralPath $binary -Destination "out/cataly-${env:VERSION}-windows-x64.exe"
+
+      - name: Build tagged per-user Windows Setup
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: ./scripts/build-windows-setup.ps1 -Tag "v$env:VERSION" -OutputDirectory out
-      # The notices list the crates linked for this target (docs/third-party.md); the script takes the
-      # Rust target triple. Each target ships its own file beside its binary.
+
+      # Optional Windows Authenticode signing slot (Azure Artifact Signing via GitHub OIDC).
+      # Skipped with a visible notice unless configured or WINDOWS_SIGNING_REQUIRED='true'.
+      - id: win_sign
+        name: Determine Windows Authenticode signing mode
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PACKAGE_ONLY: ${{ needs.gate.outputs.package_only }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          WINDOWS_SIGNING_ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+          WINDOWS_SIGNING_ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          WINDOWS_SIGNING_CERTIFICATE_PROFILE: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_PROFILE }}
+          WINDOWS_SIGNING_REQUIRED: ${{ vars.WINDOWS_SIGNING_REQUIRED }}
+        run: |
+          if ($env:PACKAGE_ONLY -eq 'true') {
+            Write-Output '::notice::Windows code signing skipped (package_only dry run).'
+            'enabled=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $vals = @(
+            $env:AZURE_CLIENT_ID,
+            $env:AZURE_TENANT_ID,
+            $env:AZURE_SUBSCRIPTION_ID,
+            $env:WINDOWS_SIGNING_ENDPOINT,
+            $env:WINDOWS_SIGNING_ACCOUNT,
+            $env:WINDOWS_SIGNING_CERTIFICATE_PROFILE
+          )
+          $configured = -not ($vals | Where-Object { [string]::IsNullOrWhiteSpace($_) })
+          $required = $env:WINDOWS_SIGNING_REQUIRED -eq 'true'
+          if (-not $configured -and $required) {
+            Write-Output '::error::WINDOWS_SIGNING_REQUIRED is true, but Azure Artifact Signing is not configured. See docs/ci-and-releasing.md.'
+            throw 'Windows code signing is required but incomplete.'
+          }
+          if (-not $configured) {
+            Write-Output '::notice::Windows Authenticode signing skipped: Azure Artifact Signing is not configured and WINDOWS_SIGNING_REQUIRED is not true. See docs/ci-and-releasing.md.'
+          }
+          "enabled=$($configured.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Azure login with GitHub OIDC (Windows signing)
+        if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Authenticode-sign Windows executables
+        if: runner.os == 'Windows' && steps.win_sign.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_PROFILE }}
+          files: |
+            ${{ github.workspace }}\out\cataly-${{ needs.gate.outputs.version }}-windows-x64.exe
+            ${{ github.workspace }}\out\cataly-windows-x64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Windows signatures and normalize release asset filename
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          SIGNED: ${{ steps.win_sign.outputs.enabled }}
+        run: |
+          $exe = "out/cataly-${env:VERSION}-windows-x64.exe"
+          $setup = 'out/cataly-windows-x64-setup.exe'
+          if ($env:SIGNED -eq 'true') {
+            foreach ($file in @($exe, $setup)) {
+              $sig = Get-AuthenticodeSignature -LiteralPath $file
+              if ($sig.Status -ne 'Valid') {
+                throw "Authenticode verification failed for $file`: $($sig.Status) $($sig.StatusMessage)"
+              }
+              Write-Host "Verified Authenticode signature for $file ($($sig.SignerCertificate.Subject))"
+            }
+          }
+          Move-Item -LiteralPath $exe -Destination "out/cataly-${env:VERSION}-windows-x64" -Force
+
       - name: Third-party notices
         shell: bash
         run: sh scripts/third-party-notices.sh ${{ matrix.triple }} "out/THIRD-PARTY-NOTICES-${{ matrix.target }}.txt"
-      # The digest scripts/publish.sh checks the downloaded artifact against: a check-run annotation of
-      # this job, which the GitHub API serves (GET /repos/{owner}/{repo}/check-runs/{job id}/annotations).
+
       - id: hash
-        name: SHA-256 of the release executables
+        name: SHA-256 of release executables
         shell: bash
         run: |
           set -euo pipefail
@@ -226,45 +446,232 @@ jobs:
             echo "::notice title=sha256 $setup::$h"
             echo "windows-setup=$h" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binary-${{ matrix.target }}
           path: out/
           if-no-files-found: error
 
-  summary:
-    name: summary
+  finalize:
+    name: assemble, sign and publish release
     needs: [gate, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+      TAG_SHA: ${{ needs.gate.outputs.tag_sha }}
+      PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+      PACKAGE_ONLY: ${{ needs.gate.outputs.package_only }}
+      RELEASE_KEY_READY: ${{ needs.gate.outputs.release_key_ready }}
+      RELEASE_DRAFT_ONLY: ${{ vars.RELEASE_DRAFT_ONLY }}
+      RELEASE_SIGNING_REQUIRED: ${{ vars.RELEASE_SIGNING_REQUIRED }}
+      NPM_PUBLISH: ${{ vars.NPM_PUBLISH }}
+      LINUX_X64: ${{ needs.build.outputs.linux-x64 }}
+      LINUX_ARM64: ${{ needs.build.outputs.linux-arm64 }}
+      DARWIN_ARM64: ${{ needs.build.outputs.darwin-arm64 }}
+      DARWIN_X64: ${{ needs.build.outputs.darwin-x64 }}
+      WINDOWS_X64: ${{ needs.build.outputs.windows-x64 }}
+      WINDOWS_SETUP: ${{ needs.build.outputs.windows-setup }}
+      WINDOWS_SIGNED: ${{ needs.build.outputs.windows-signed }}
     steps:
-      - shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Download all five platform build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: binary-*
+          path: artifacts
+
+      - id: bundle
+        name: Verify digests, extract extension, pack npm tarballs and sign SHA256SUMS
+        shell: bash
         env:
-          V: ${{ needs.gate.outputs.version }}
-          LINUX_X64: ${{ needs.build.outputs.linux-x64 }}
-          LINUX_ARM64: ${{ needs.build.outputs.linux-arm64 }}
-          DARWIN_ARM64: ${{ needs.build.outputs.darwin-arm64 }}
-          DARWIN_X64: ${{ needs.build.outputs.darwin-x64 }}
-          WINDOWS_X64: ${{ needs.build.outputs.windows-x64 }}
-          WINDOWS_SETUP: ${{ needs.build.outputs.windows-setup }}
+          CATALY_RELEASE_KEY: ${{ vars.CATALY_RELEASE_KEY }}
+          CATALY_RELEASE_SIGNING_KEY: ${{ secrets.CATALY_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          next="sh scripts/publish.sh $V"
-          case "$V" in *-*) next="$next --prerelease" ;; esac
+          bundle="$RUNNER_TEMP/release-bundle"
+          mkdir -p "$bundle"
+
+          check_digest() {
+            local file="$1" expected="$2" got
+            [ -f "$file" ] || { echo "::error::Missing expected release artifact: $file"; exit 1; }
+            got="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ "$got" != "$expected" ]; then
+              echo "::error::Digest mismatch for $file: got $got, expected $expected"
+              exit 1
+            fi
+          }
+
+          check_digest "artifacts/binary-linux-x64/cataly-$VERSION-linux-x64" "$LINUX_X64"
+          check_digest "artifacts/binary-linux-arm64/cataly-$VERSION-linux-arm64" "$LINUX_ARM64"
+          check_digest "artifacts/binary-darwin-arm64/cataly-$VERSION-darwin-arm64" "$DARWIN_ARM64"
+          check_digest "artifacts/binary-darwin-x64/cataly-$VERSION-darwin-x64" "$DARWIN_X64"
+          check_digest "artifacts/binary-windows-x64/cataly-$VERSION-windows-x64" "$WINDOWS_X64"
+          check_digest "artifacts/binary-windows-x64/cataly-windows-x64-setup.exe" "$WINDOWS_SETUP"
+
+          pack_args=()
+          for target in linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64; do
+            cp "artifacts/binary-$target/cataly-$VERSION-$target" "$bundle/"
+            chmod 755 "$bundle/cataly-$VERSION-$target"
+            cp "artifacts/binary-$target/THIRD-PARTY-NOTICES-$target.txt" "$bundle/"
+            pack_args+=("$target=$bundle/cataly-$VERSION-$target")
+          done
+          cp "artifacts/binary-windows-x64/cataly-windows-x64-setup.exe" "$bundle/"
+          cp install.sh install.ps1 LICENSE "$bundle/"
+
+          "$bundle/cataly-$VERSION-linux-x64" extension > "$bundle/cataly-$VERSION.ts"
+          CATALY_REPO_SLUG="$GITHUB_REPOSITORY" sh scripts/npm-pack.sh "$VERSION" "$bundle" "${pack_args[@]}"
+
+          (
+            cd "$bundle"
+            for f in *; do
+              case "$f" in
+                SHA256SUMS*) ;;
+                *) sha256sum -- "$f" ;;
+              esac
+            done > "$RUNNER_TEMP/SHA256SUMS"
+          )
+          mv "$RUNNER_TEMP/SHA256SUMS" "$bundle/SHA256SUMS"
+
+          signed="false"
+          if [ "$PACKAGE_ONLY" != "true" ] && [ -n "${CATALY_RELEASE_SIGNING_KEY:-}" ]; then
+            key_file="$RUNNER_TEMP/release.pem"
+            umask 077
+            printf '%s\n' "$CATALY_RELEASE_SIGNING_KEY" > "$key_file"
+            pem_pub="$(openssl pkey -in "$key_file" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')"
+            if [ "$RELEASE_KEY_READY" != "true" ] || [ "$pem_pub" != "$CATALY_RELEASE_KEY" ]; then
+              rm -f "$key_file"
+              echo "::error::CATALY_RELEASE_SIGNING_KEY public key does not match CATALY_RELEASE_KEY / install.sh"
+              exit 1
+            fi
+            openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$bundle/SHA256SUMS" -out "$RUNNER_TEMP/sig.bin"
+            openssl pkeyutl -verify -rawin -inkey "$key_file" -sigfile "$RUNNER_TEMP/sig.bin" -in "$bundle/SHA256SUMS" >/dev/null
+            rm -f "$key_file"
+            od -An -v -tx1 "$RUNNER_TEMP/sig.bin" | tr -d ' \n' > "$bundle/SHA256SUMS.sig"
+            signed="true"
+
+            # Smoke test fresh install in an isolated home against the signed bundle.
+            iso="$RUNNER_TEMP/install-smoke"
+            mkdir -p "$iso/home" "$iso/config" "$iso/state" "$iso/data" "$iso/cache" "$iso/run"
+            env -i PATH="$PATH" HOME="$iso/home" XDG_CONFIG_HOME="$iso/config" \
+              XDG_STATE_HOME="$iso/state" XDG_DATA_HOME="$iso/data" XDG_CACHE_HOME="$iso/cache" \
+              XDG_RUNTIME_DIR="$iso/run" sh "$bundle/install.sh" "$bundle"
+            env -i PATH="$PATH" HOME="$iso/home" XDG_CONFIG_HOME="$iso/config" \
+              XDG_STATE_HOME="$iso/state" XDG_DATA_HOME="$iso/data" XDG_CACHE_HOME="$iso/cache" \
+              XDG_RUNTIME_DIR="$iso/run" "$iso/home/.local/bin/cataly" status --install
+          elif [ "$PACKAGE_ONLY" != "true" ]; then
+            if [ "$RELEASE_SIGNING_REQUIRED" = "true" ]; then
+              echo "::error::RELEASE_SIGNING_REQUIRED is true, but secrets.CATALY_RELEASE_SIGNING_KEY is missing. See docs/ci-and-releasing.md."
+              exit 1
+            fi
+            echo "::notice::Ed25519 signing skipped (secrets.CATALY_RELEASE_SIGNING_KEY not set); GitHub Release will remain a Draft. See docs/ci-and-releasing.md."
+          fi
+
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          ls -lh "$bundle"
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-bundle-${{ needs.gate.outputs.version }}
+          path: ${{ runner.temp }}/release-bundle/
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release and publish when signed
+        if: needs.gate.outputs.package_only != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.bundle.outputs.signed }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/release-bundle"
+          notes="$RUNNER_TEMP/release-notes.md"
+
+          if [ -f "release-notes/$TAG.md" ]; then
+            cp "release-notes/$TAG.md" "$notes"
+          else
+            python3 - "$VERSION" "$TAG" > "$notes" <<'PY'
+          import pathlib, re, sys
+          version, tag = sys.argv[1], sys.argv[2]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## {re.escape(version)}\b[^\n]*\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+          if m:
+              print(m.group(1).strip())
+          else:
+              print(f"Release {tag}.")
+          PY
+          fi
+
           {
-            echo "### Cataly $V: five verified binaries and Windows Setup"
-            echo
+            echo ""
+            echo "### Release verification summary"
+            echo ""
+            echo "- Reproducible double-build verified on all 5 targets (\`linux-x64\`, \`linux-arm64\`, \`darwin-arm64\`, \`darwin-x64\`, \`windows-x64\`)"
+            echo "- Ed25519 manifest signature (\`SHA256SUMS.sig\`): \`$SIGNED\`"
+            echo "- Windows Authenticode signed: \`${WINDOWS_SIGNED:-false}\`"
+          } >> "$notes"
+
+          pre_flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            pre_flags=(--prerelease)
+          fi
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+              "${pre_flags[@]+"${pre_flags[@]}"}" --notes-file "$notes"
+          else
+            gh release edit "$TAG" "${pre_flags[@]+"${pre_flags[@]}"}" --notes-file "$notes"
+          fi
+
+          gh release upload "$TAG" "$bundle"/* --clobber
+
+          if [ "$SIGNED" = "true" ] && [ "$RELEASE_DRAFT_ONLY" != "true" ]; then
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --draft=false --prerelease --latest=false
+            else
+              gh release edit "$TAG" --draft=false --latest
+            fi
+            if [ "$NPM_PUBLISH" = "true" ]; then
+              gh workflow run publish-npm.yml --repo "$GITHUB_REPOSITORY" --ref main \
+                -f release_tag="$TAG" -f dry_run=false
+              echo "Dispatched publish-npm.yml for $TAG"
+            fi
+          else
+            echo "::notice::Release $TAG kept as Draft (signed=$SIGNED, RELEASE_DRAFT_ONLY=${RELEASE_DRAFT_ONLY:-false})."
+          fi
+
+      - name: Write release summary
+        shell: bash
+        env:
+          SIGNED: ${{ steps.bundle.outputs.signed }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Cataly $VERSION (package_only=$PACKAGE_ONLY, signed=$SIGNED)"
+            echo ""
             echo "| asset | SHA-256 |"
             echo "| --- | --- |"
-            echo "| cataly-$V-linux-x64 | \`$LINUX_X64\` |"
-            echo "| cataly-$V-linux-arm64 | \`$LINUX_ARM64\` |"
-            echo "| cataly-$V-darwin-arm64 | \`$DARWIN_ARM64\` |"
-            echo "| cataly-$V-darwin-x64 | \`$DARWIN_X64\` |"
-            echo "| cataly-$V-windows-x64 | \`$WINDOWS_X64\` |"
+            echo "| cataly-$VERSION-linux-x64 | \`$LINUX_X64\` |"
+            echo "| cataly-$VERSION-linux-arm64 | \`$LINUX_ARM64\` |"
+            echo "| cataly-$VERSION-darwin-arm64 | \`$DARWIN_ARM64\` |"
+            echo "| cataly-$VERSION-darwin-x64 | \`$DARWIN_X64\` |"
+            echo "| cataly-$VERSION-windows-x64 | \`$WINDOWS_X64\` |"
             echo "| cataly-windows-x64-setup.exe | \`$WINDOWS_SETUP\` |"
-            echo
-            echo "Next, on the owner's machine in a clean checkout of v$V: \`$next\`"
           } >> "$GITHUB_STEP_SUMMARY"
-

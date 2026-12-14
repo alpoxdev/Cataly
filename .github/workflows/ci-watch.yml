@@ -1,14 +1,10 @@
 name: ci watch
 
-# Manual by default. Set CI_AUTO_RETRY=on to enable automatic sweeps.
-# Runs the failed jobs of a failed ci run on an open pull request or of the newest push run on main
-# again, up to the run's third attempt (scripts/ci-watch.sh). A third failure on main opens the issue
-# "main CI fails after 3 attempts" (or updates the open one), and a later passing main run closes
-# it. It runs when a ci run finishes, every 15 minutes (a rerun started with the workflow token does
-# not start this workflow again when it finishes) and on dispatch. It never merges.
-#
-# It never checks out or runs pull request code: every trigger runs main's copy of the script, so
-# the cue runners take it when CUE_RUNNER is `on`.
+# Manual by default. Set repository variable CI_AUTO_RETRY=on to enable automatic sweeps.
+# Reruns failed jobs of a failed ci run on open pull requests or the newest push run on main,
+# up to the run's third attempt (scripts/ci-watch.sh). A third failure on main opens or updates
+# "main CI fails after 3 attempts", and a later passing main run closes it. Never merges and
+# never checks out pull request code.
 
 on:
   workflow_run:
@@ -24,15 +20,19 @@ permissions:
   issues: write
   pull-requests: read
 
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   watch:
     name: watch
-    if: github.repository == 'vntrevx/Cataly' && (github.event_name == 'workflow_dispatch' || vars.CI_AUTO_RETRY == 'on')
-    # Serialize only enabled sweeps. A skipped automatic trigger must not displace a manual one.
+    if: vars.CI_DISABLED != 'true' && (github.event_name == 'workflow_dispatch' || vars.CI_AUTO_RETRY == 'on')
     concurrency:
       group: ci-watch
       cancel-in-progress: false
-    runs-on: ${{ vars.CUE_RUNNER == 'on' && fromJSON('["self-hosted", "linux", "x64", "cue"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

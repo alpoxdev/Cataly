@@ -1,0 +1,74 @@
+# Automated dependency updates targeting `dev` (never directly to `main`).
+# Workflows pin every third-party GitHub Action to a full 40-char commit SHA with a `# vX` tag
+# comment (enforced by tests/workflow_guards.rs); Dependabot updates both the SHA and comment
+# together in one grouped weekly PR.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    labels:
+      - dependencies
+      - ci
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    versioning-strategy: increase-if-necessary
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+      - rust
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # Major Rust dependency bumps require manual review, `docs/third-party.md` updates,
+      # and explicit approval of any `scripts/dependency-ceilings` change.
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+
+  - package-ecosystem: bun
+    directory: /extension
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+      - extension
+    groups:
+      extension-dev-deps:
+        patterns:
+          - "*"
+    ignore:
+      # Keep pinned to the minimum supported stock OMP release tested in CI (DESIGN 3.4).
+      - dependency-name: "@oh-my-pi/pi-coding-agent"

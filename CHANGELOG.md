@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Overhauled `.github/` CI/CD and open-source governance: SHA-pinned workflows on `dev` and
+  `main` with a `CI Required` rollup gate, path-classified PR runs, `actionlint`/`shellcheck`/
+  PowerShell/docs/rustdoc checks, `release-tag.yml` and `publish-npm.yml` automation with
+  optional signing slots (`docs/ci-and-releasing.md`), Dependabot, `CODEOWNERS`, issue/PR
+  forms, `SECURITY.md`, and `CODE_OF_CONDUCT.md`.
 - The Discord Models menu adds suggestions and thinking levels from the selected
   headless OMP session. Settings also accept `persistent` for OMP versions that support it.
 - Status reports the digest of the settings actually applied, even if the file has
