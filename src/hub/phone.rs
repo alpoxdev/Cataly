@@ -322,18 +322,24 @@ pub(crate) fn callee_zone(
     number: &str,
     given: Option<&str>,
 ) -> Result<jiff::tz::TimeZone, String> {
-    if let Some(z) = given {
+    if let Some(z) = given.map(str::trim).filter(|z| !z.is_empty()) {
         return jiff::tz::TimeZone::get(z)
             .map_err(|_| format!("zone: {z} is not an IANA time zone"));
     }
-    let country = |n: &str| calling_code(n).to_string();
-    match &settings.to {
-        Some(owner) if country(owner) == country(number) => Ok(zone(settings)),
-        _ => Err(
+    let number = normalized_number(number);
+    let owner_matches = settings.to.as_deref().is_some_and(|owner| {
+        let owner = normalized_number(owner);
+        let code = calling_code(&owner);
+        !code.is_empty() && code == calling_code(&number)
+    });
+    if owner_matches {
+        Ok(zone(settings))
+    } else {
+        Err(
             "zone: the person is in another country than the owner; give their IANA zone \
                   (such as Europe/London) so their quiet hours are kept"
                 .into(),
-        ),
+        )
     }
 }
 
@@ -366,15 +372,16 @@ pub(crate) fn check_callee(
     if settings.others_daily_calls == 0 {
         return Err("calls to other people are off (others_daily_calls = 0)".into());
     }
-    if !e164(number) {
+    let number = normalized_number(number);
+    if !e164(&number) {
         return Err(
             "number: expected an E.164 number such as +15555550100 (country code first)".into(),
         );
     }
-    if settings.to.as_deref() == Some(number) {
+    if settings.to.as_deref().map(normalized_number).as_deref() == Some(number.as_str()) {
         return Err("number: that is the owner's own phone; call him without number".into());
     }
-    if settings.from.as_deref() == Some(number) {
+    if settings.from.as_deref().map(normalized_number).as_deref() == Some(number.as_str()) {
         return Err("number: that is Cataly's own carrier number".into());
     }
     if purpose.trim().chars().count() < 10 {
@@ -390,7 +397,19 @@ pub(crate) fn check_callee(
 fn normalized_number(number: &str) -> String {
     number
         .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    *c,
+                    '-' | '('
+                        | ')'
+                        | '.'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
         .collect()
 }
 
@@ -407,7 +426,8 @@ fn approves_call(text: &str, number: &str, purpose: &str) -> bool {
         .strip_prefix("APPROVE PHONE ")
         .and_then(|approval| approval.split_once(':'))
         .is_some_and(|(approved_number, approved_purpose)| {
-            normalized_number(approved_number) == number && approved_purpose.trim() == purpose
+            normalized_number(approved_number) == normalized_number(number)
+                && approved_purpose.trim() == purpose.trim()
         })
 }
 
@@ -1044,10 +1064,16 @@ fn write_secret(path: &std::path::Path, text: &str) -> Result<(), String> {
 
 /// The windows of one hours list, checked.
 fn windows(name: &str, lines: &[String]) -> Result<String, String> {
-    for line in lines {
+    let trimmed: Vec<String> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    for line in &trimmed {
         Window::parse(line).map_err(|e| format!("{name}: {line}: {e}"))?;
     }
-    Ok(crate::config::file::string_list(lines))
+    Ok(crate::config::file::string_list(&trimmed))
 }
 
 /// `phone.setup`: on the owner's word, saves what he gave and reports what is still missing.
@@ -1098,9 +1124,7 @@ async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
     }
     let mut keys: Vec<(&str, String)> = Vec::new();
     if let Some(provider) = p::PROVIDER.text(input) {
-        if !matches!(provider, "twilio" | "koreaaitel") {
-            return Err("provider: twilio or koreaaitel".into());
-        }
+        let provider = carrier_provider(provider)?;
         keys.push(("provider", crate::config::file::toml_string(provider)));
     }
     for (param, key) in [(&p::TO, "to"), (&p::FROM, "from")] {
@@ -1198,13 +1222,23 @@ async fn setup(hub: &Hub, input: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+fn carrier_provider(provider: &str) -> Result<&'static str, String> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "twilio" => Ok("twilio"),
+        "koreaaitel" => Ok("koreaaitel"),
+        _ => Err("provider: twilio or koreaaitel".into()),
+    }
+}
+
 /// The owner's room as `<relay>:<room>`, from `discord:<room>` or a message reference.
 fn room_of(text: &str) -> Option<String> {
     if let Some((relay, room, _)) = super::owner::cited(text) {
         return Some(format!("{relay}:{room}"));
     }
     let (relay, room) = text.trim().split_once(':')?;
-    (matches!(relay, "discord" | "telegram" | "slack")
+    let relay = relay.trim().to_ascii_lowercase();
+    let room = room.trim();
+    (matches!(relay.as_str(), "discord" | "telegram" | "slack")
         && !room.is_empty()
         && !room.contains(|c: char| c.is_whitespace() || c == '/'))
     .then(|| format!("{relay}:{room}"))
@@ -1539,5 +1573,52 @@ mod tests {
         phone.save(std::slice::from_ref(&p));
         let again = Phone::new(&dir);
         assert_eq!(again.state().pending, vec![p]);
+    }
+
+    #[test]
+    fn phone_inputs_normalize_numbers_zones_windows_providers_and_rooms() {
+        assert_eq!(
+            normalized_number("\u{202a}+82\u{00a0}(10).0000-0199\u{202c}"),
+            "+821000000199"
+        );
+
+        let mut s = PhoneSettings::default();
+        s.others_daily_calls = 5;
+        s.to = Some("+1-555-555-0100".into());
+        s.from = Some("+1-555-555-0101".into());
+
+        assert_eq!(
+            callee_zone(&s, "+15555550199", Some(" Europe/London ")).unwrap(),
+            jiff::tz::TimeZone::get("Europe/London").unwrap()
+        );
+        assert_eq!(
+            callee_zone(&s, "+1 (555) 555-0199", Some("   ")).unwrap(),
+            zone(&s)
+        );
+
+        assert!(check_callee(&s, "+1 (555) 555-0100", "confirm appointment").is_err());
+        assert!(check_callee(&s, "+1 (555) 555-0101", "confirm appointment").is_err());
+        assert!(check_callee(&s, "+1 (555) 555-0199", "confirm appointment").is_ok());
+
+        assert!(approves_call(
+            "APPROVE PHONE \u{202a}+82\u{00a0}10.0000.0199\u{202c}: confirm delivery",
+            "+82 10-0000-0199",
+            " confirm delivery "
+        ));
+
+        assert_eq!(
+            windows(
+                "call_hours",
+                &[" mon-fri 09:00-18:00 ".into(), "   ".into()]
+            )
+            .unwrap(),
+            crate::config::file::string_list(&["mon-fri 09:00-18:00".to_string()])
+        );
+        assert_eq!(carrier_provider(" Twilio ").as_deref(), Ok("twilio"));
+        assert_eq!(
+            carrier_provider(" KoreaAITel ").as_deref(),
+            Ok("koreaaitel")
+        );
+        assert_eq!(room_of(" Discord : 12345 "), Some("discord:12345".into()));
     }
 }
