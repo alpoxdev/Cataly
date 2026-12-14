@@ -1582,10 +1582,12 @@ mod tests {
             "+821000000199"
         );
 
-        let mut s = PhoneSettings::default();
-        s.others_daily_calls = 5;
-        s.to = Some("+1-555-555-0100".into());
-        s.from = Some("+1-555-555-0101".into());
+        let s = PhoneSettings {
+            others_daily_calls: 5,
+            to: Some("+1-555-555-0100".into()),
+            from: Some("+1-555-555-0101".into()),
+            ..PhoneSettings::default()
+        };
 
         assert_eq!(
             callee_zone(&s, "+15555550199", Some(" Europe/London ")).unwrap(),
