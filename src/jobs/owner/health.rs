@@ -126,6 +126,17 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
     out
 }
 
+fn sandbox_check(sandboxed: bool) -> Option<Check> {
+    sandboxed.then(|| {
+        check(
+            "sandbox",
+            "warn",
+            "macOS denied the hub permission to start /bin/ps; an inherited Seatbelt sandbox may also restrict child tools and services",
+            Some("restart the hub outside the agent sandbox (for a user service: cataly service refresh)"),
+        )
+    })
+}
+
 /// The configured lead's line in `cataly health`. Never a warning: a lead that cannot start alerts
 /// the owner on its own, and a sleeping lead is a normal state. A recovering start shows its
 /// evidence (target, phase and elapsed time, attempts and next retry, cleanup and lease) and the
@@ -212,6 +223,9 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
     let config = ctx.config();
     let now = crate::sys::now_ms();
     let mut out = hub_checks(ctx, &config);
+    if let Some(c) = sandbox_check(crate::sys::host::macos_seatbelt_sandboxed().await) {
+        out.push(c);
+    }
     let rows = ctx.store.read(crate::store::Reads::jobs).await?;
     for (name, job) in &config.jobs {
         let Some(every) = job.trigger.every().filter(|_| job.enabled) else {
@@ -733,5 +747,15 @@ mod tests {
         let checks = super::hub_checks(&ctx, &ctx.config());
         assert_eq!(find(&checks, "lead"), None, "no intake, no lead needed");
         assert_eq!(find(&checks, "discord.token"), None);
+    }
+
+    #[test]
+    fn sandbox_check_warns_only_when_sandboxed() {
+        assert_eq!(super::sandbox_check(false), None);
+        let warning = super::sandbox_check(true).unwrap();
+        assert_eq!(warning.name, "sandbox");
+        assert_eq!(warning.level, "warn");
+        assert!(warning.detail.contains("Seatbelt sandbox"));
+        assert!(warning.next.as_deref().is_some_and(|n| !n.is_empty()));
     }
 }
