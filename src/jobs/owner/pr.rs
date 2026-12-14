@@ -85,13 +85,16 @@ pub(super) struct Visit<'a> {
 
 /// `owner/name#N` for a PR reference or a GitHub PR URL (WS req. 40); owner and name lower case.
 pub(crate) fn parse_ref(text: &str) -> Option<String> {
+    const PREFIX: &str = "https://github.com/";
     let text = text.trim();
-    let (repo, number) = if text
-        .get(..19)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://github.com/"))
+    if text.contains(char::is_whitespace) || text.contains(crate::jobs::event::blanked) {
+        return None;
+    }
+    let (repo, number) = if let Some((_, rest)) = text
+        .split_at_checked(PREFIX.len())
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(PREFIX))
     {
-        let rest = text
-            .get(19..)?
+        let rest = rest
             .split(['?', '#'])
             .next()
             .unwrap_or_default()
@@ -119,15 +122,17 @@ pub(crate) fn parse_ref(text: &str) -> Option<String> {
         let (repo, n) = text.split_once('#')?;
         (repo.to_string(), n)
     };
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let n: u64 = number.parse().ok().filter(|n| *n > 0)?;
     let (owner, name) = repo.split_once('/')?;
     let ok = |p: &str| {
-        !p.is_empty()
+        !matches!(p, "" | "." | "..")
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    (ok(owner) && ok(name) && !name.contains('/'))
-        .then(|| format!("{}#{n}", repo.to_ascii_lowercase()))
+    (ok(owner) && ok(name)).then(|| format!("{}#{n}", repo.to_ascii_lowercase()))
 }
 
 /// GitHub text is untrusted: one line, no control or direction characters, cut.
