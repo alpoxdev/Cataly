@@ -225,11 +225,11 @@ impl Base {
             return Err("the URL has no host".into());
         }
         let port = match port {
-            Some(p) => p
+            Some(raw) => raw
                 .parse::<u16>()
                 .ok()
-                .filter(|p| *p > 0)
-                .ok_or_else(|| "bad port".to_string())?,
+                .filter(|port| *port > 0 && !raw.starts_with('+'))
+                .ok_or("bad port")?,
             None if tls => 443,
             None => 80,
         };
