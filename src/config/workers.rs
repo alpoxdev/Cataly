@@ -35,42 +35,29 @@ pub(crate) struct WorkerSettings {
 }
 
 fn parse_host_port(authority: &str, allow_port: bool) -> Option<String> {
-    if let Some(v6) = authority.strip_prefix('[') {
-        let (h, tail) = v6.split_once(']')?;
-        h.parse::<std::net::Ipv6Addr>().ok()?;
-        match tail {
-            "" => {}
-            _ if allow_port => {
-                tail.strip_prefix(':')?
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|p| *p > 0)?;
-            }
-            _ => return None,
+    let host = if allow_port
+        && !authority.ends_with(']')
+        && let Some((host, port)) = authority.rsplit_once(':')
+    {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
         }
-        return Some(format!("[{}]", h.to_ascii_lowercase()));
-    }
-    if authority.contains(['[', ']']) {
-        return None;
-    }
-    let h = match authority.split_once(':') {
-        Some((h, p)) if allow_port => {
-            p.parse::<u16>().ok().filter(|p| *p > 0)?;
-            h
-        }
-        Some(_) => return None,
-        None => authority,
+        host
+    } else {
+        authority
     };
-    if h.is_empty()
-        || h == "."
-        || h == ".."
-        || !h
+    if let Some(v6) = host.strip_prefix('[') {
+        let address = v6.strip_suffix(']')?.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(format!("[{address}]"));
+    }
+    if matches!(host, "" | "." | "..")
+        || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         return None;
     }
-    Some(h.to_ascii_lowercase())
+    Some(host.to_ascii_lowercase())
 }
 
 /// A normalised Git origin: `host/owner/name`, from an HTTPS, SSH or scp-like URL.
@@ -91,7 +78,7 @@ pub(crate) fn normalise_origin(url: &str) -> Option<String> {
         (parse_host_port(host_part, true)?, path)
     } else if let Some((left, path)) = url.split_once("]:") {
         let host_part = left.rsplit_once('@').map_or(left, |(_, h)| h);
-        if !host_part.starts_with('[') {
+        if left.contains('/') || !host_part.starts_with('[') {
             return None;
         }
         (parse_host_port(&format!("{host_part}]"), false)?, path)
