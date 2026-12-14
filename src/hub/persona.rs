@@ -34,7 +34,8 @@ const NAME_TAIL: &str = ". Introduce yourself by it; the product is still Cataly
 /// Sets the lead's name and/or personality text on the owner's word `word`.
 pub(crate) async fn set(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> {
     let name = p::NAME
-        .text(input)
+        .raw(input)
+        .and_then(Value::as_str)
         .map(|n| check_name(n, word))
         .transpose()?;
     let text = p::TEXT
