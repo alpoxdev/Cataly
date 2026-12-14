@@ -74,8 +74,7 @@ and on manual dispatch, across the five release targets: `linux-x64` (`ubuntu-24
 
 Every Rust/Bun job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`,
 `Swatinem/rust-cache` (writing caches on first-attempt pushes to `main` and `dev`), and Bun (`1.4.5`)
-with its cache per `extension/bun.lock`. Windows jobs also initialize the MSVC toolchain via
-`.github/actions/msvc-dev-cmd`.
+with its cache per `extension/bun.lock`.
 
 - `Quality Guardrails`: `cargo fmt --all -- --check`, `cargo metadata --locked`, `cargo clippy`
   (default and `--workspace --features voice`), `cargo doc` with `RUSTDOCFLAGS=-D warnings`, Bun

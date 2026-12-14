@@ -236,12 +236,6 @@ jobs:
         shell: bash
         run: bash scripts/ci-free-disk.sh
 
-      - name: Configure MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ./.github/actions/msvc-dev-cmd
-        with:
-          arch: amd64
-
       - name: Toolchain (rust-toolchain.toml) and target
         shell: bash
         run: |

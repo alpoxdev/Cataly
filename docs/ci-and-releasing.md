@@ -21,13 +21,12 @@ date by [`.github/dependabot.yml`](../.github/dependabot.yml) and enforced by
 | [`.github/workflows/ci-watch.yml`](../.github/workflows/ci-watch.yml) | `CI Auto-Retry Watch` | `workflow_dispatch`, optional `workflow_run` (`CI`) / `schedule` | Retries failed CI jobs up to attempt 3 when manually dispatched or when `vars.CI_AUTO_RETRY == 'on'`. Never checks out PR code. |
 | [`.github/workflows/soak.yml`](../.github/workflows/soak.yml) | `Hub Soak` | Weekly Monday `schedule`, `workflow_dispatch` | Runs `Hub Soak (linux-x64)` memory/FD/task leak suite (`tests/soak.rs`) against `CATALY_SOAK_ANON_KIB`. |
 
-Shared composite actions:
+Shared composite action:
 
 - [`.github/actions/setup/action.yml`](../.github/actions/setup/action.yml) installs the toolchain
   pinned in `rust-toolchain.toml`, restores/saves `Swatinem/rust-cache` (writing caches only on
-  first-attempt pushes to `main` and `dev`), and optionally configures Bun (`1.4.5`).
-- [`.github/actions/msvc-dev-cmd/action.yml`](../.github/actions/msvc-dev-cmd/action.yml) locates
-  Visual Studio via `vswhere.exe` and exports the MSVC `amd64` toolchain environment on Windows.
+  first-attempt pushes to `main` and `dev`), and optionally configures Bun (`1.4.5`). Windows jobs
+  rely on `rustc`, `cc`, and `cmake`'s native `vswhere.exe` MSVC discovery under Git Bash.
 
 ## Branch Protection and PR Routing
 

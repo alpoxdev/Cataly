@@ -495,12 +495,6 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/ci-free-disk.sh
 
-      - name: Configure MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ./.github/actions/msvc-dev-cmd
-        with:
-          arch: amd64
-
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
@@ -568,12 +562,6 @@ jobs:
       - name: Free disk space (Linux)
         if: runner.os == 'Linux'
         run: bash scripts/ci-free-disk.sh
-
-      - name: Configure MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ./.github/actions/msvc-dev-cmd
-        with:
-          arch: amd64
 
       - uses: ./.github/actions/setup
         with:
@@ -658,12 +646,6 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/ci-free-disk.sh
 
-      - name: Configure MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ./.github/actions/msvc-dev-cmd
-        with:
-          arch: amd64
-
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
@@ -731,12 +713,6 @@ jobs:
       - name: Free disk space (Linux)
         if: runner.os == 'Linux'
         run: bash scripts/ci-free-disk.sh
-
-      - name: Configure MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ./.github/actions/msvc-dev-cmd
-        with:
-          arch: amd64
 
       - uses: ./.github/actions/setup
         with:
