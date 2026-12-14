@@ -125,16 +125,30 @@ async fn serve(mut conn: TcpStream, token: &str, claimed: &AtomicBool) -> Option
         reply(&mut conn, "404 Not Found", "").await;
         return None;
     }
+    let conn_upgrade = header("connection").is_some_and(|c| {
+        c.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    let version_ok = header("sec-websocket-version").is_some_and(|v| v == "13");
+    let Some(key) = header("sec-websocket-key")
+        .filter(|k| !k.is_empty())
+        .filter(|_| conn_upgrade && version_ok)
+    else {
+        reply(&mut conn, "400 Bad Request", "").await;
+        return None;
+    };
     if claimed.swap(true, Ordering::AcqRel) {
         reply(&mut conn, "409 Conflict", "").await;
         return None;
     }
-    let key = header("sec-websocket-key")?;
     let accept = derive_accept_key(key.as_bytes());
     let text = format!(
         "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
     );
-    conn.write_all(text.as_bytes()).await.ok()?;
+    if conn.write_all(text.as_bytes()).await.is_err() {
+        claimed.store(false, Ordering::Release);
+        return None;
+    }
     let _ = conn.set_nodelay(true);
     let config = WebSocketConfig::default()
         .max_message_size(Some(FRAME_MAX))
@@ -179,5 +193,50 @@ mod tests {
             got.into_text().unwrap().as_str(),
             "{\"event\":\"connected\"}"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_upgrade_does_not_claim_call_stream() {
+        let mut l = bind("tok".into()).await.unwrap();
+        let send_raw = |raw: &'static [u8]| {
+            let port = l.port;
+            async move {
+                let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                c.write_all(raw).await.unwrap();
+                let mut out = String::new();
+                c.read_to_string(&mut out).await.unwrap();
+                out
+            }
+        };
+
+        let missing_key = send_raw(
+            b"GET /stream/tok HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(missing_key.starts_with("HTTP/1.1 400"), "{missing_key}");
+
+        let bad_conn = send_raw(
+            b"GET /stream/tok HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: close\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await;
+        assert!(bad_conn.starts_with("HTTP/1.1 400"), "{bad_conn}");
+
+        let bad_ver = send_raw(
+            b"GET /stream/tok HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 8\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await;
+        assert!(bad_ver.starts_with("HTTP/1.1 400"), "{bad_ver}");
+
+        let tcp = TcpStream::connect(("127.0.0.1", l.port)).await.unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::client_async(format!("ws://127.0.0.1:{}/stream/tok", l.port), tcp)
+                .await
+                .unwrap();
+        let mut server = l.streams.recv().await.unwrap().unwrap();
+        ws.send(Message::text("{\"event\":\"media\"}"))
+            .await
+            .unwrap();
+        let got = server.next().await.unwrap().unwrap();
+        assert_eq!(got.into_text().unwrap().as_str(), "{\"event\":\"media\"}");
     }
 }
