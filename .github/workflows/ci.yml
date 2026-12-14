@@ -102,7 +102,7 @@ jobs:
       - id: pick
         name: Classify changed paths and build target matrices
         env:
-          OS: ${{ inputs.os || (github.event_name == 'push' && 'release') || 'all' }}
+          OS: ${{ inputs.os || (github.event_name == 'schedule' && 'all') || 'release' }}
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
