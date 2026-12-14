@@ -420,6 +420,8 @@ jobs:
 
       - name: Test (Unix)
         if: runner.os != 'Windows'
+        env:
+          CATALY_TEST_SHARD: ${{ matrix.target == 'darwin-arm64' && 'core' || '' }}
         run: |
           read -ra args <<< "$FEATURES"
           sh scripts/ci-test.sh "${args[@]}"
@@ -556,6 +558,7 @@ jobs:
         run: bash scripts/ci-free-disk.sh
 
       - uses: ./.github/actions/setup
+        id: setup
         with:
           target: ${{ matrix.target }}
           variant: contract
@@ -606,6 +609,18 @@ jobs:
         run: >-
           cargo test --locked --test contract_session -- --nocapture --exact
           lead_sleeps_and_wakes_against_stock_omp
+
+      # These are ordinary integration tests, not stock OMP contracts. The minimum
+      # runner takes the default build, the latest runner takes the voice build.
+      - name: Integration tests (${{ matrix.voice && 'with voice' || 'default' }})
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.target == 'darwin-arm64' && github.event_name != 'schedule' }}
+        env:
+          CATALY_TEST_SHARD: long
+          FEATURES: ${{ matrix.voice && '--workspace --features voice' || '' }}
+        run: |
+          unset CATALY_CONTRACT_OMP_PATH
+          read -ra args <<< "$FEATURES"
+          sh scripts/ci-test.sh "${args[@]}"
 
   # End-to-end signed installer smoke using a throwaway Ed25519 key in an isolated home.
   smoke:

@@ -831,17 +831,27 @@ def build_matrices(
     has_smoke = bool(flags["full_matrix"] or flags["smoke_gates"])
     smoke_matrix = matrix if has_smoke else PLACEHOLDER_MATRIX
 
+    darwin_voice = any(e["target"] == "darwin-arm64" for e in selected) and bool(
+        flags["full_matrix"] or flags["voice"] or event == "workflow_dispatch"
+    )
     need_latest_omp = bool(
         event == "schedule" or flags["full_matrix"] or flags["latest_omp"]
     )
-    latest_tag = resolve_latest_omp() if need_latest_omp else ""
+    latest_tag = resolve_latest_omp() if (need_latest_omp or darwin_voice) else ""
 
     contract_include: list[dict[str, Any]] = []
     for entry in selected:
-        contract_include.append({**entry, "omp": "v19.1.1", "omp_name": "OMP"})
-        if latest_tag:
+        contract_include.append(
+            {**entry, "omp": "v19.1.1", "omp_name": "OMP", "voice": False}
+        )
+        if latest_tag and (need_latest_omp or entry["target"] == "darwin-arm64"):
             contract_include.append(
-                {**entry, "omp": latest_tag, "omp_name": "latest OMP"}
+                {
+                    **entry,
+                    "omp": latest_tag,
+                    "omp_name": "latest OMP",
+                    "voice": True,
+                }
             )
     contract_matrix = {"include": contract_include}
 

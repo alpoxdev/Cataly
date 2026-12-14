@@ -105,12 +105,16 @@ only on first-attempt pushes to `main` to stay within GitHub's 10 GB quota, and 
 - `Build & Test (<target>)` and `Build & Test with Voice (<target>)`: full test suite via
   `scripts/ci-test.sh` (Unix) or native `cargo test` (Windows), target-specific `fmt`/`clippy` on
   non-`linux-x64` runners (already covered by `Quality Guardrails` on `linux-x64`), and native
-  macOS/Windows Bun bridge checks when `extension/` changed.
+  macOS/Windows Bun bridge checks when `extension/` changed. On Apple Silicon (`darwin-arm64`),
+  `lanes` and `workers` (`CATALY_TEST_SHARD=long`) run after the OMP contracts on the existing
+  contract runners: the minimum OMP job takes the default tests and the latest OMP job takes the
+  voice tests. Nightly runs still check only the OMP contracts.
 - `Release Build & Budgets (<target>)`: both release builds, binary size limits, and idle memory
   budgets (or `scripts/windows-smoke.ps1` on Windows).
 - `Contract against OMP (<target>)` and `Contract against latest OMP (<target>)`: every `contract*`
   test against stock OMP `v19.1.1` (minimum supported) and the latest upstream release, verified
-  against `SHA256SUMS.txt`.
+  against `SHA256SUMS.txt` (plus the Apple Silicon `long` shard integration tests on non-nightly
+  runs).
 - `Release Smoke (<target>)`: builds a release binary with a throwaway Ed25519 key, signs local
   assets, installs via `install.sh` or `scripts/windows-smoke.ps1 -SignedInstall`, and checks
   `cataly version` and `cataly health`.

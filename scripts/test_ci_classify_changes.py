@@ -180,8 +180,11 @@ class ClassificationContractTests(unittest.TestCase):
             [("linux-x64", False), ("linux-x64", True), ("linux-arm64", False)],
         )
         self.assertEqual(
-            [(e["target"], e["omp_name"]) for e in matrices["contract_matrix"]["include"]],
-            [("linux-x64", "OMP"), ("linux-arm64", "OMP")],
+            [
+                (e["target"], e["omp_name"], e["voice"])
+                for e in matrices["contract_matrix"]["include"]
+            ],
+            [("linux-x64", "OMP", False), ("linux-arm64", "OMP", False)],
         )
 
         voice_res = dev_push("crates/voice/src/lib.rs")
@@ -203,6 +206,37 @@ class ClassificationContractTests(unittest.TestCase):
         self.assertEqual(
             [e["target"] for e in mac_mat["matrix"]["include"]],
             ["linux-x64", "linux-arm64", "darwin-arm64"],
+        )
+        self.assertEqual(
+            [
+                (e["target"], e["omp_name"], e["voice"])
+                for e in mac_mat["contract_matrix"]["include"]
+            ],
+            [
+                ("linux-x64", "OMP", False),
+                ("linux-arm64", "OMP", False),
+                ("darwin-arm64", "OMP", False),
+            ],
+        )
+
+        mac_voice_res = dev_push("src/sys/service.rs", "crates/voice/src/lib.rs")
+        mac_voice_mat, _ = MOD.build_matrices(
+            mac_voice_res,
+            event="push",
+            os_choice="release",
+            resolve_latest_omp=lambda: "v19.6.1",
+        )
+        self.assertEqual(
+            [
+                (e["target"], e["omp_name"], e["voice"])
+                for e in mac_voice_mat["contract_matrix"]["include"]
+            ],
+            [
+                ("linux-x64", "OMP", False),
+                ("linux-arm64", "OMP", False),
+                ("darwin-arm64", "OMP", False),
+                ("darwin-arm64", "latest OMP", True),
+            ],
         )
 
         win_res = dev_push("crates/windows-setup/src/main.rs", "install.ps1")
