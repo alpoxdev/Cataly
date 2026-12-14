@@ -68,8 +68,13 @@ impl Tunnel {
 
 /// The quick-tunnel address in `cloudflared`'s output.
 fn address(log: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?i)https://([a-z0-9-]+)\.trycloudflare\.com").ok()?;
-    re.captures_iter(log).find_map(|cap| {
+    static ADDRESS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i-u)https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.trycloudflare\.com(?:$|[\s/?#|"'])"#,
+        )
+        .ok()
+    });
+    ADDRESS.as_ref()?.captures_iter(log).find_map(|cap| {
         let sub = cap.get(1)?.as_str();
         (!sub.eq_ignore_ascii_case("api"))
             .then(|| format!("https://{}.trycloudflare.com", sub.to_ascii_lowercase()))
@@ -277,7 +282,7 @@ mod tests {
     fn tunnel_address_ws_url_and_dns_answers_are_guarded() {
         assert_eq!(
             address(
-                "INF https://api.trycloudflare.com\nINF | https://Brave-Owl-123.trycloudflare.com |"
+                "INF https://api.trycloudflare.com\nINF https://owl.trycloudflare.com.example.org\nINF | https://Brave-Owl-123.trycloudflare.com |"
             ),
             Some("https://brave-owl-123.trycloudflare.com".into())
         );
