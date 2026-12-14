@@ -396,83 +396,45 @@ mod tests {
         assert!(!key_file.contains(&format!(" {key}")));
     }
 
-    #[test]
-    fn call_sid_guard_and_path_normalization() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    #[tokio::test]
+    async fn call_sid_guard_and_path_normalization() {
         let acct = format!("AC{}", "0123456789abcdef".repeat(2));
         let tok = "fedcba9876543210".repeat(2);
         let call_sid = format!("CA{}", "0123456789abcdef".repeat(2));
+        let body = r#"{"status":"completed","incoming_phone_numbers":[]}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base, seen) = http::tests::canned(vec![reply; 3]).await;
+        let creds = Credentials::new(&acct, Some(&tok), None).unwrap();
+        let client = Twilio::new(base, creds);
 
-        rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        for bad in ["../Accounts.json", "CA123"] {
+            assert!(client.state(bad).await.is_err());
+            assert!(client.hang_up(bad).await.is_err());
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "invalid SIDs must not connect"
+        );
 
-            let server = tokio::spawn(async move {
-                while let Ok((mut sock, _)) = listener.accept().await {
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let mut buf = [0_u8; 2048];
-                        let n = sock.read(&mut buf).await.unwrap_or(0);
-                        let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-                        if let Some(line) = req.lines().next() {
-                            let _ = tx.send(line.to_string());
-                        }
-                        let body = r#"{"status":"completed","incoming_phone_numbers":[]}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    });
-                }
-            });
-
-            let base = crate::relay::http::Base::parse(&format!("http://{addr}")).unwrap();
-            let creds = Credentials::new(&acct, Some(&tok), None).unwrap();
-            let client = Twilio::new(base, creds);
-
-            assert!(client.state("../Accounts.json").await.is_err());
-            assert!(client.hang_up("../Accounts.json").await.is_err());
-            assert!(client.state("CA123").await.is_err());
-            assert!(client.hang_up("CA123").await.is_err());
-            tokio::task::yield_now().await;
-            assert!(rx.try_recv().is_err(), "invalid call SIDs must not connect");
-
-            let _ = client.state(&format!(" {call_sid} ")).await;
-            let state_line = rx.recv().await.unwrap();
-            assert!(
-                state_line.starts_with(&format!(
-                    "GET /2010-04-01/Accounts/{acct}/Calls/{call_sid}.json "
-                )),
-                "unexpected state request line: {state_line}"
-            );
-
-            client.hang_up(&format!(" {call_sid} ")).await.unwrap();
-            let hang_line = rx.recv().await.unwrap();
-            assert!(
-                hang_line.starts_with(&format!(
-                    "POST /2010-04-01/Accounts/{acct}/Calls/{call_sid}.json "
-                )),
-                "unexpected hang_up request line: {hang_line}"
-            );
-
-            let _ = client.owns(" +15555550100 ").await;
-            let owns_line = rx.recv().await.unwrap();
-            assert!(
-                owns_line.starts_with(&format!(
-                    "GET /2010-04-01/Accounts/{acct}/IncomingPhoneNumbers.json?PhoneNumber=%2B15555550100 "
-                )),
-                "unexpected owns request line: {owns_line}"
-            );
-
-            server.abort();
-        });
+        let padded = format!(" {call_sid} ");
+        assert_eq!(client.state(&padded).await.unwrap().status, "completed");
+        client.hang_up(&padded).await.unwrap();
+        assert_eq!(client.owns(" +15555550100 ").await.unwrap(), None);
+        let requests = seen.lock().unwrap();
+        let lines: Vec<_> = requests.iter().map(|r| r.lines().next().unwrap()).collect();
+        let prefix = format!("/api/2010-04-01/Accounts/{acct}");
+        assert_eq!(
+            lines,
+            [
+                format!("GET {prefix}/Calls/{call_sid}.json HTTP/1.1"),
+                format!("POST {prefix}/Calls/{call_sid}.json HTTP/1.1"),
+                format!(
+                    "GET {prefix}/IncomingPhoneNumbers.json?PhoneNumber=%2B15555550100 HTTP/1.1"
+                ),
+            ]
+        );
     }
 }
