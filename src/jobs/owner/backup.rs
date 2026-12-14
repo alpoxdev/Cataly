@@ -66,14 +66,6 @@ enum Place {
     Elsewhere,
 }
 
-fn is_windows_local_path(url: &str) -> bool {
-    let bytes = url.as_bytes();
-    let drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
-        && bytes.get(1) == Some(&b':')
-        && matches!(bytes.get(2), Some(b'/' | b'\\'));
-    drive || url.starts_with("\\\\")
-}
-
 fn is_github_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")
 }
@@ -84,10 +76,18 @@ fn github_path(url: &str) -> Option<&str> {
         .or_else(|| url.strip_prefix("ssh://"))
     {
         let (authority, path) = rest.split_once('/')?;
+        if authority.contains(['?', '#', '\\']) {
+            return None;
+        }
         let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         let host = match host_port.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => host_port,
+            Some((h, port)) => {
+                if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+                    return None;
+                }
+                h
+            }
+            None => host_port,
         };
         return is_github_host(host).then_some(path);
     }
@@ -96,11 +96,38 @@ fn github_path(url: &str) -> Option<&str> {
     }
     let (lhs, path) = url.split_once(':')?;
     let host = lhs.rsplit_once('@').map_or(lhs, |(_, h)| h);
-    (!host.contains('/') && !host.contains('\\') && is_github_host(host)).then_some(path)
+    (!lhs.contains(['/', '\\']) && is_github_host(host)).then_some(path)
+}
+
+/// A share (including a file URL with an authority) is not a local backup. Git on
+/// Unix reads a drive-like `D:/path` as an SSH remote on host D.
+fn local_path(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("file:///") {
+        // Git decodes file URLs before opening them. A second separator starts a UNC path.
+        return !rest.starts_with(['/', '\\'])
+            && !rest
+                .get(..3)
+                .is_some_and(|s| s.eq_ignore_ascii_case("%2f") || s.eq_ignore_ascii_case("%5c"));
+    }
+    if let Some(rest) = url.strip_prefix('/') {
+        return !rest.starts_with(['/', '\\']);
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let path = Path::new(url);
+        path.is_absolute()
+            && matches!(
+                path.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            )
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 fn place(url: &str) -> Place {
-    if url.starts_with('/') || url.starts_with("file://") || is_windows_local_path(url) {
+    if local_path(url) {
         return Place::Local;
     }
     match github_path(url).map(|p| {
@@ -449,25 +476,27 @@ async fn git_value(git: &Git<'_, '_>, args: &[&str]) -> Result<Option<String>, S
         .filter(|v| !v.is_empty()))
 }
 
-/// Decision 16, before every push of the Cataly home: the push URL as configured and as git expands
-/// it must each be a GitHub repository that reads back private, or a path on this machine. Anything
+/// Decision 16, before every push of the Cataly home: every push URL as configured and as Git
+/// expands it must be a GitHub repository that reads back private, or a local path. Anything
 /// else, a public or missing repository, or a visibility that cannot be read, refuses the push.
 async fn remote_is_private(git: &Git<'_, '_>, b: &Backup) -> Result<(), String> {
     let pushurl = format!("remote.{}.pushurl", b.remote);
     let url = format!("remote.{}.url", b.remote);
-    let configured = match git_value(git, &["config", "--get", &pushurl]).await? {
+    let configured = match git_value(git, &["config", "--get-all", &pushurl]).await? {
         Some(found) => found,
-        None => git_value(git, &["config", "--get", &url])
+        None => git_value(git, &["config", "--get-all", &url])
             .await?
             .unwrap_or_else(|| b.remote.clone()),
     };
-    let expanded = git_value(git, &["remote", "get-url", "--push", &b.remote])
-        .await?
-        .unwrap_or_else(|| configured.clone());
-    let mut urls = vec![configured, expanded];
+    let expanded = git_value(git, &["remote", "get-url", "--push", "--all", &b.remote]).await?;
+    let mut urls: Vec<_> = configured
+        .lines()
+        .chain(expanded.as_deref().into_iter().flat_map(str::lines))
+        .collect();
+    urls.sort_unstable();
     urls.dedup();
     for url in urls {
-        let repo = match place(&url) {
+        let repo = match place(url) {
             Place::Local => continue,
             Place::GitHub(repo) => repo,
             Place::Elsewhere => {
@@ -639,9 +668,20 @@ mod tests {
         );
         assert_eq!(place("git@ssh.github.com:o/n.git"), gh("o/n"));
         assert_eq!(place("git@GitHub.com:o/n.git"), gh("o/n"));
-        assert_eq!(place(r"C:\backups\home"), Place::Local);
-        assert_eq!(place("D:/backups/home"), Place::Local);
-        assert_eq!(place(r"\\nas\backups\home"), Place::Local);
+        for path in [r"C:\backups\home", "D:/backups/home"] {
+            assert_eq!(
+                place(path),
+                if cfg!(windows) {
+                    Place::Local
+                } else {
+                    Place::Elsewhere
+                }
+            );
+        }
+        assert_eq!(place(r"\\nas\backups\home"), Place::Elsewhere);
+        assert_eq!(place("//nas/backups/home"), Place::Elsewhere);
+        assert_eq!(place("file://nas/backups/home"), Place::Elsewhere);
+        assert_eq!(place("file:////nas/backups/home"), Place::Elsewhere);
         assert_eq!(place("origin"), Place::Elsewhere);
         assert_eq!(
             private("o/n", Ok(&json!({ "private": true }))),
