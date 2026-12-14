@@ -469,23 +469,19 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
     // kept run still names it; that run's own pruning removes it.
     let pruned =
         "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
-    let mut files = Vec::new();
-    {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT body_path {pruned} AND body_path IS NOT NULL AND NOT EXISTS \
-             (SELECT 1 FROM job_runs WHERE stdout_path = body_path OR stderr_path = body_path)"
-        ))?;
-        let rows = stmt.query_map(params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN], |r| {
-            r.get::<_, String>(0)
-        })?;
-        for row in rows {
-            files.push(row?);
-        }
-    }
-    tx.execute(
-        &format!("DELETE {pruned}"),
-        params![now - EVENT_KEEP_MS, EVENT_KEEP_MIN],
-    )?;
+    // Scan each run path column once, not once per event. Only matches enter NOT IN:
+    // this bounds the set by the candidates and keeps NULL output paths out of it.
+    let cutoff = (now - EVENT_KEEP_MS, EVENT_KEEP_MIN);
+    let mut files = tx
+        .prepare(&format!(
+            "WITH candidates(path) AS MATERIALIZED (SELECT body_path {pruned} AND body_path IS NOT NULL) \
+             SELECT path FROM candidates WHERE path NOT IN ( \
+                 SELECT stdout_path FROM job_runs WHERE stdout_path IN candidates \
+                 UNION ALL SELECT stderr_path FROM job_runs WHERE stderr_path IN candidates)"
+        ))?
+        .query_map(cutoff, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.execute(&format!("DELETE {pruned}"), cutoff)?;
     let old = "FROM job_runs AS r WHERE r.state IN ('applied', 'broken') AND r.started_ms < ?1 \
                AND r.id < (SELECT MAX(id) FROM job_runs WHERE job = r.job)";
     {
