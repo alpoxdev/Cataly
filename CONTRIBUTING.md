@@ -90,9 +90,12 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
   resolved once per extended run by the `targets` job. Both contract jobs verify the
   executable against the release's `SHA256SUMS.txt` before running it.
-- `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows on pull requests: the release binary built
+- `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows and Apple Silicon
+  on extended pull requests: the release binary built
   with a throwaway key and installed from a signed local folder via the platform installer,
-  then `cataly version` and `cataly health`.
+  then `cataly version` and `cataly health`. On Apple Silicon this is a required step of
+  `release build (darwin-arm64)` rather than a sixth macOS job. Release builds wait for
+  `cargo deny` to finish so the longer builds and contracts can queue first.
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
 newest commit is tested to the end. A release requires all four release-check targets to pass
