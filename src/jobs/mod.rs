@@ -13,7 +13,7 @@ mod schedule;
 mod stream;
 pub(crate) mod update;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -306,72 +306,62 @@ impl Jobs {
     /// The job view (WS req. 69).
     pub(crate) async fn list(&self) -> Result<Vec<JobView>, JobsError> {
         let config = self.ctx.config();
-        let names: Vec<String> = config.jobs.keys().cloned().collect();
-        let (rows, runs, ticks) = self
-            .ctx
+        let ctx = Arc::clone(&self.ctx);
+        self.ctx
             .store
             .read(move |r| {
-                let mut ticks = HashMap::new();
-                for name in &names {
-                    let memory = r.memory(name, false)?;
-                    let get = |subject: &str, condition: &str| {
-                        memory
-                            .iter()
-                            .find(|(s, c, _)| s == subject && c == condition)
-                            .map(|(_, _, v)| v.clone())
+                // Keep the schedule, run and tick facts on one side of any concurrent commit.
+                let snapshot = r.0.unchecked_transaction()?;
+                let mut out = Vec::with_capacity(config.jobs.len());
+                for (name, job) in &config.jobs {
+                    let row = r.job(name)?;
+                    let row = row.as_ref();
+                    let tick = |key| r.memory_value(name, owner::TICK, key, false);
+                    let errors = match r.memory_value(name, name, "errors", false)? {
+                        Some(errors) => Some(errors),
+                        None => tick("failures")?,
                     };
-                    let errors = get(name, "errors")
-                        .or_else(|| get(owner::TICK, "failures"))
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .unwrap_or(0);
-                    let last_good =
-                        get(owner::TICK, "last_good").and_then(|v| v.parse::<i64>().ok());
-                    ticks.insert(name.clone(), (errors, last_good, get(owner::TICK, "error")));
+                    let state = match row {
+                        _ if ctx.is_running(name) => "running",
+                        _ if !job.enabled => "disabled",
+                        Some(r) if r.consumed => "consumed",
+                        Some(r) if r.held => "on hold",
+                        _ => "waiting for trigger",
+                    };
+                    out.push(JobView {
+                        name: name.clone(),
+                        kind: job.kind().to_string(),
+                        trigger: job.trigger.canonical(),
+                        enabled: job.enabled,
+                        dry_run: job.dry_run,
+                        state: state.to_string(),
+                        held: row.is_some_and(|r| r.held),
+                        consumed: row.is_some_and(|r| r.consumed),
+                        needs_ack: row.is_some_and(|r| r.needs_ack),
+                        next_due_ms: row.and_then(|r| r.next_due_ms).filter(|_| job.enabled),
+                        skipped: row.map_or(0, |r| r.skipped),
+                        error_streak: errors.and_then(|v| v.parse().ok()).unwrap_or(0),
+                        last_good_ms: tick("last_good")?.and_then(|v| v.parse().ok()),
+                        last_error: tick("error")?,
+                        destinations: job.destinations.clone(),
+                        last_run: r.last_run(name)?.map(|r| RunView {
+                            id: r.id,
+                            dry: r.dry,
+                            started_ms: r.started_ms,
+                            ended_ms: r.ended_ms,
+                            outcome: r.outcome,
+                            exit_code: r.exit_code,
+                            stdout_path: r.stdout_path.filter(|_| r.kept),
+                            stderr_path: r.stderr_path.filter(|_| r.kept),
+                            note: "the time limit ends only the direct child; anything it detached keeps running".into(),
+                        }),
+                    });
                 }
-                Ok((r.jobs()?, r.last_runs()?, ticks))
+                snapshot.commit()?;
+                Ok(out)
             })
-            .await?;
-        let mut out = Vec::with_capacity(config.jobs.len());
-        for (name, job) in &config.jobs {
-            let row = rows.iter().find(|r| &r.name == name);
-            let running = self.ctx.is_running(name);
-            let state = match row {
-                _ if running => "running",
-                _ if !job.enabled => "disabled",
-                Some(r) if r.consumed => "consumed",
-                Some(r) if r.held => "on hold",
-                _ => "waiting for trigger",
-            };
-            out.push(JobView {
-                name: name.clone(),
-                kind: job.kind().to_string(),
-                trigger: job.trigger.canonical(),
-                enabled: job.enabled,
-                dry_run: job.dry_run,
-                state: state.to_string(),
-                held: row.is_some_and(|r| r.held),
-                consumed: row.is_some_and(|r| r.consumed),
-                needs_ack: row.is_some_and(|r| r.needs_ack),
-                next_due_ms: row.and_then(|r| r.next_due_ms).filter(|_| job.enabled),
-                skipped: row.map_or(0, |r| r.skipped),
-                error_streak: ticks.get(name).map_or(0, |t| t.0),
-                last_good_ms: ticks.get(name).and_then(|t| t.1),
-                last_error: ticks.get(name).and_then(|t| t.2.clone()),
-                destinations: job.destinations.clone(),
-                last_run: runs.iter().find(|r| &r.job == name).map(|r| RunView {
-                    id: r.id,
-                    dry: r.dry,
-                    started_ms: r.started_ms,
-                    ended_ms: r.ended_ms,
-                    outcome: r.outcome.clone(),
-                    exit_code: r.exit_code,
-                    stdout_path: r.stdout_path.clone().filter(|_| r.kept),
-                    stderr_path: r.stderr_path.clone().filter(|_| r.kept),
-                    note: "the time limit ends only the direct child; anything it detached keeps running".into(),
-                }),
-            });
-        }
-        Ok(out)
+            .await
+            .map_err(Into::into)
     }
 
     /// Runs one dry tick of a job now and returns its events (OJ req. 11).

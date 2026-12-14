@@ -252,11 +252,8 @@ impl Reads {
 
     pub(crate) fn job(&self, name: &str) -> rusqlite::Result<Option<JobRow>> {
         self.0
-            .query_row(
-                &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE name = ?1"),
-                [name],
-                job_from_row,
-            )
+            .prepare_cached(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE name = ?1"))?
+            .query_row([name], job_from_row)
             .optional()
     }
 
@@ -312,7 +309,18 @@ impl Reads {
             .optional()
     }
 
-    /// The newest run of every job.
+    /// The newest run in the job's (job, id) index range, including dry and unfinished runs.
+    pub(crate) fn last_run(&self, job: &str) -> rusqlite::Result<Option<RunRecord>> {
+        self.0
+            .prepare_cached(&format!(
+                "SELECT {RUN_COLUMNS} FROM job_runs WHERE job = ?1 ORDER BY id DESC LIMIT 1"
+            ))?
+            .query_row([job], run_from_row)
+            .optional()
+    }
+
+    /// Tests inspect all recorded jobs, including ones absent from the current configuration.
+    #[cfg(test)]
     pub(crate) fn last_runs(&self) -> rusqlite::Result<Vec<RunRecord>> {
         let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {RUN_COLUMNS} FROM job_runs WHERE id IN (SELECT MAX(id) FROM job_runs GROUP BY job) ORDER BY job"
