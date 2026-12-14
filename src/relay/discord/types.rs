@@ -14,9 +14,7 @@ const VOICE_FLAG: u64 = 1 << 13;
 const TOKEN_MAX: usize = 512;
 
 fn id_of(v: Option<&Value>) -> Option<Snowflake> {
-    v.and_then(Value::as_str)
-        .map(str::trim)
-        .and_then(Snowflake::parse)
+    v.and_then(Value::as_str).and_then(Snowflake::parse)
 }
 
 fn text_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -24,7 +22,7 @@ fn text_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn interaction_token(raw: &Value) -> Option<&str> {
-    let token = text_of(raw, "token")?.trim();
+    let token = text_of(raw, "token")?;
     (!token.is_empty()
         && token.len() <= TOKEN_MAX
         && token
@@ -132,10 +130,7 @@ pub(super) fn voice_command(
 
 /// A CDN URL without its expiring signature parameters (`ex`, `is`, `hm`).
 fn stable_url(url: &str) -> String {
-    let (without_frag, frag) = match url.split_once('#') {
-        Some((head, f)) => (head, Some(f)),
-        None => (url, None),
-    };
+    let (without_frag, frag) = url.split_at(url.find('#').unwrap_or(url.len()));
     let Some((base, query)) = without_frag.split_once('?') else {
         return url.to_string();
     };
@@ -143,14 +138,10 @@ fn stable_url(url: &str) -> String {
         .split('&')
         .filter(|p| !matches!(p.split('=').next(), Some("ex" | "is" | "hm")))
         .collect();
-    let rebuilt = if kept.is_empty() {
-        base.to_string()
+    if kept.is_empty() {
+        format!("{base}{frag}")
     } else {
-        format!("{base}?{}", kept.join("&"))
-    };
-    match frag {
-        Some(f) => format!("{rebuilt}#{f}"),
-        None => rebuilt,
+        format!("{base}?{}{frag}", kept.join("&"))
     }
 }
 
@@ -559,21 +550,23 @@ mod tests {
     }
 
     #[test]
-    fn press_trims_ids_and_token_and_preserves_modal_order() {
+    fn press_requires_exact_credentials_and_preserves_modal_order() {
         let now = std::time::Instant::now();
-        let padded = json!({
-            "id": " 1 ",
-            "token": " abc_DEF.1-2 ",
-            "application_id": " 8 ",
-            "channel_id": " 7 ",
+        let mut padded = json!({
+            "id": "1",
+            "token": "abc_DEF.1-2",
+            "application_id": "8",
+            "channel_id": "7",
             "type": 3,
             "data": {"component_type": 2, "custom_id": "cq:1"},
-            "message": {"id": " 55 "},
+            "message": {"id": "55"},
             "member": {"user": {"id": " 42 "}}
         });
         let p = Press::parse(&padded, now).unwrap();
         let app = Snowflake::parse("8").unwrap();
-        assert!(p.by_owner(app, owner()));
+        assert!(!p.by_owner(app, owner()));
+        padded["token"] = json!(" abc_DEF.1-2 ");
+        assert!(Press::parse(&padded, now).is_none());
 
         let modal = json!({
             "id": "1",
