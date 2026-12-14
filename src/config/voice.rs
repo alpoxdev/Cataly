@@ -468,8 +468,7 @@ fn enabled(
     let key_file = if codex {
         None
     } else {
-        v.string(errors, "key_file")
-            .map(|p| PathBuf::from(p.trim()))
+        v.string(errors, "key_file").map(PathBuf::from)
     };
     if key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
         errors.push(v.error("key_file", "must be an absolute path"));
@@ -804,7 +803,7 @@ summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 
     #[cfg(feature = "voice")]
     #[test]
     fn voice_string_settings_trim_whitespace_and_normalize_keywords() {
-        let abs_key = format!("{}/voice-key", crate::config::tests::PATH_PREFIX);
+        let abs_key = format!("{}/voice-key ", crate::config::tests::PATH_PREFIX);
         let padded = format!(
             r#"
 [discord]
@@ -825,7 +824,7 @@ delegation = " Client "
 zone = " UTC "
 transport = " WebSocket "
 api_base = " https://api.openai.com "
-key_file = " {abs_key} "
+key_file = "{abs_key}"
 search_price = 0.01
 backend_prices = {{ input = 0.2, cached_input = 0.02, cache_write = 0.25, output = 1.2 }}
 summary_prices = {{ input = 0.1, cached_input = 0.01, cache_write = 0.125, output = 0.5 }}
