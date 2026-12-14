@@ -1,22 +1,24 @@
 name: setup
 description: >
-  Install the Rust toolchain from rust-toolchain.toml, configure quota-safe Cargo caching
-  (saved only on first-attempt pushes to main or dev, restored everywhere), and optionally
-  install Bun with its package cache. Every workflow job that builds or tests Cataly runs
-  this composite action after actions/checkout.
+  Install the Rust toolchain from rust-toolchain.toml, configure quota-safe shared Cargo
+  caching (saved only on first-attempt pushes to main, restored everywhere), and optionally
+  install Bun with optional package-cache restoration.
 
 inputs:
   target:
     description: Release target this job builds (linux-x64, linux-arm64, darwin-arm64, darwin-x64, windows-x64).
     required: true
   variant:
-    description: Optional job variant suffix (for example voice or quality) added to the cache key.
+    description: Optional job variant suffix (for example voice, quality, release, smoke, contract).
     default: ""
   bun:
-    description: Whether this job needs Bun.
+    description: Whether this job needs the Bun runtime binary.
     default: "true"
+  bun_packages:
+    description: Whether this job runs bun install and needs ~/.bun/install/cache restored.
+    default: "false"
   save_cache:
-    description: Set to false to disable writing to the Cargo cache even on main/dev pushes.
+    description: Set to false to disable writing to the Cargo cache even on main pushes.
     default: "auto"
 
 runs:
@@ -38,12 +40,39 @@ runs:
         host_info="$(rustc -vV | tr -d '\r')"
         grep -qx 'host: x86_64-pc-windows-msvc' <<< "$host_info"
 
+    - id: cache_cfg
+      name: Resolve shared Cargo cache group
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        VARIANT: ${{ inputs.variant }}
+      run: |
+        set -euo pipefail
+        case "$VARIANT" in
+          "")
+            shared_key="${TARGET}-build"
+            ;;
+          voice|quality)
+            shared_key="${TARGET}-voice-build"
+            ;;
+          release|smoke)
+            shared_key="${TARGET}-release"
+            ;;
+          contract)
+            shared_key="${TARGET}-contract"
+            ;;
+          *)
+            shared_key="${TARGET}-${VARIANT}"
+            ;;
+        esac
+        printf 'shared_key=%s\n' "$shared_key" >> "$GITHUB_OUTPUT"
+
     - name: Restore and save Cargo cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        key: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
+        shared-key: ${{ steps.cache_cfg.outputs.shared_key }}
         cache-on-failure: "false"
-        save-if: ${{ inputs.save_cache != 'false' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.run_attempt == '1' }}
+        save-if: ${{ inputs.save_cache != 'false' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
 
     - if: inputs.bun == 'true'
       name: Set up Bun
@@ -51,7 +80,7 @@ runs:
       with:
         bun-version: 1.4.5
 
-    - if: inputs.bun == 'true'
+    - if: inputs.bun == 'true' && inputs.bun_packages == 'true'
       name: Cache Bun packages
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

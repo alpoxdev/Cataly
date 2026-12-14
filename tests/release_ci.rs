@@ -71,6 +71,7 @@ fn full_jobs() -> Vec<Value> {
     let mut jobs = vec![
         passed("Changed Paths & Targets"),
         passed("Quality Guardrails"),
+        passed("Extension (Bun)"),
         passed("Cargo Deny & Dependency Ceilings"),
         passed("Workflow Lint"),
         passed("PowerShell Syntax"),

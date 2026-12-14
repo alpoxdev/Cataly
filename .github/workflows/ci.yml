@@ -66,11 +66,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      category: ${{ steps.pick.outputs.category }}
       code: ${{ steps.pick.outputs.code }}
       docs: ${{ steps.pick.outputs.docs }}
       docs_only: ${{ steps.pick.outputs.docs_only }}
       workflows: ${{ steps.pick.outputs.workflows }}
       powershell: ${{ steps.pick.outputs.powershell }}
+      deny: ${{ steps.pick.outputs.deny }}
+      extension: ${{ steps.pick.outputs.extension }}
+      rust: ${{ steps.pick.outputs.rust }}
+      rust_lint: ${{ steps.pick.outputs.rust_lint }}
+      ci_guards: ${{ steps.pick.outputs.ci_guards }}
+      voice: ${{ steps.pick.outputs.voice }}
+      platform_macos: ${{ steps.pick.outputs.platform_macos }}
+      platform_windows: ${{ steps.pick.outputs.platform_windows }}
+      full_matrix: ${{ steps.pick.outputs.full_matrix }}
       essentials: ${{ steps.pick.outputs.essentials }}
       has_build: ${{ steps.pick.outputs.has_build }}
       has_release: ${{ steps.pick.outputs.has_release }}
@@ -86,173 +96,38 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Classifier contract tests
+        run: python3 -m unittest -v scripts/test_ci_classify_changes.py
+
       - id: pick
         name: Classify changed paths and build target matrices
         env:
           OS: ${{ inputs.os || (github.event_name == 'push' && 'release') || 'all' }}
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: >-
+          python3 scripts/ci-classify-changes.py
+          --workflow ci.yml
+          --os "$OS"
+          --pr "$PR"
+          --base "$BASE_SHA"
+          --before "$BEFORE_SHA"
+          --head "$HEAD_SHA"
 
-          code=true
-          docs=true
-          docs_only=false
-          workflows=true
-          powershell=true
-          essentials=false
-          macos=false
-          windows=false
-
-          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
-            changed="$(git diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null || true)"
-            if [ -n "$changed" ]; then
-              code=false
-              docs=false
-              workflows=false
-              powershell=false
-              while IFS= read -r file; do
-                [ -n "$file" ] || continue
-                case "$file" in
-                  *.md|docs/*|spec/*|release-notes/*|LICENSE|NOTICE|.github/ISSUE_TEMPLATE/*|.github/CODEOWNERS)
-                    docs=true
-                    ;;
-                  .github/workflows/*|.github/actions/*|.github/dependabot.yml|scripts/*.sh|install.sh|.githooks/*)
-                    workflows=true
-                    code=true
-                    ;;
-                  *.ps1|crates/windows-setup/*|*windows*)
-                    powershell=true
-                    windows=true
-                    code=true
-                    ;;
-                  *macos*|*darwin*)
-                    macos=true
-                    code=true
-                    ;;
-                  *)
-                    code=true
-                    ;;
-                esac
-              done <<< "$changed"
-              if ! $code && $docs; then
-                docs_only=true
-              fi
-              if ! $code && ! $docs && ! $workflows && ! $powershell; then
-                code=true
-                docs=true
-                workflows=true
-                powershell=true
-              fi
-            fi
-
-            labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' || true)"
-            if grep -qx 'ci:all' <<< "$labels"; then
-              echo "pull request #$PR labeled ci:all: running all five targets"
-              code=true
-              docs=true
-              docs_only=false
-              workflows=true
-              powershell=true
-            else
-              OS="pr"
-              if grep -qx 'macos' <<< "$labels"; then macos=true; fi
-              if grep -qx 'windows' <<< "$labels"; then windows=true; fi
-              if ! $macos && ! $windows; then essentials=true; fi
-              echo "pull request #$PR: code=$code docs=$docs docs_only=$docs_only workflows=$workflows powershell=$powershell macos=$macos windows=$windows"
-            fi
-          fi
-
-          emit code "$code"
-          emit docs "$docs"
-          emit docs_only "$docs_only"
-          emit workflows "$workflows"
-          emit powershell "$powershell"
-          emit essentials "$essentials"
-
-          all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-24.04", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13120000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17940000, "max_bytes": 11260000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
-            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 16770000, "max_bytes": 10130000, "max_idle_kb": 11300, "max_idle_anon_kb": 0},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20440000, "max_bytes": 11840000, "max_idle_kb": 7930, "max_idle_anon_kb": 0},
-            {"target": "windows-x64", "family": "windows", "os": "windows-latest", "patience": 3, "test_jobs": "1", "exe": ".exe"}
-          ]'
-          placeholder='{"include":[{"target":"none","family":"linux","os":"ubuntu-24.04","runs_on":"ubuntu-24.04","patience":1,"test_jobs":"","voice":false,"omp":"v19.1.1","omp_name":"OMP"}]}'
-
-          if ! $code && [ "$EVENT" != "schedule" ]; then
-            emit has_build false
-            emit has_release false
-            emit has_contract false
-            emit has_smoke false
-            emit matrix "$placeholder"
-            emit build_matrix "$placeholder"
-            emit contract_matrix "$placeholder"
-            emit smoke_matrix "$placeholder"
-            exit 0
-          fi
-
-          matrix=$(jq -c --arg os "$OS" --argjson macos "$macos" --argjson windows "$windows" '{include: [.[] |
-            select($os == "all" or ($os == "release" and .target != "darwin-x64") or .family == $os or ($os == "pr" and
-              (.family == "linux" or (.target == "darwin-arm64" and $macos) or (.family == "windows" and $windows)))) |
-            . + {runs_on: .os}]}' <<< "$all")
-          echo "matrix=$matrix"
-
-          # Always run `build with voice` on linux-x64 even on unlabeled PRs so crates/voice
-          # never goes untested; extended runs run `build with voice` on every selected target.
-          build_matrix=$(jq -c --argjson essentials "$essentials" '{include: [.include[] |
-            . + {voice: false},
-            (select(($essentials | not) or .target == "linux-x64") + {voice: true})]}' <<< "$matrix")
-          echo "build_matrix=$build_matrix"
-
-          smoke_matrix=$(jq -c --arg event "$EVENT" \
-            '{include: [.include[] | select($event != "pull_request" or .family == "windows")]}' <<< "$matrix")
-          has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")
-          if [ "$has_smoke" != "true" ]; then
-            smoke_matrix="$placeholder"
-          fi
-
-          has_release="true"
-          if [ "$essentials" = "true" ] && [ "$EVENT" = "pull_request" ]; then
-            has_release="false"
-          fi
-
-          latest=""
-          if ! $essentials || [ "$EVENT" = "schedule" ]; then
-            for attempt in 1 2 3; do
-              if latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName); then
-                break
-              fi
-              echo "Transient OMP release lookup failure (attempt $attempt/3); retrying" >&2
-              sleep "$((attempt * 3))"
-            done
-            [ -n "$latest" ] || { echo "::error::Failed to resolve latest stock OMP release"; exit 1; }
-            echo "OMP latest release: $latest"
-          fi
-
-          contract_matrix=$(jq -c --arg latest "$latest" '{include: [.include[] |
-            . + {omp: "v19.1.1", omp_name: "OMP"},
-            (select($latest != "") + {omp: $latest, omp_name: "latest OMP"})]}' <<< "$matrix")
-          echo "contract_matrix=$contract_matrix"
-
-          emit has_build true
-          emit has_release "$has_release"
-          emit has_contract true
-          emit has_smoke "$has_smoke"
-          emit matrix "$matrix"
-          emit build_matrix "$build_matrix"
-          emit contract_matrix "$contract_matrix"
-          emit smoke_matrix "$smoke_matrix"
-
-  # Independent quality, static-analysis, documentation-build, TypeScript, and CI-guard checks.
-  # Every step after checkout runs under `!cancelled()` without continue-on-error so one run
-  # surfaces every violation together while preserving a failing exit status.
+  # Independent quality, static-analysis, documentation-build, and CI/packaging guard checks.
+  # Heavy Rust lint/doc steps run only when Rust or clippy config changed; workflow/npm-only
+  # changes run only formatting and the CI/packaging contract tests.
   quality:
     name: Quality Guardrails
-    if: github.event_name != 'schedule' && needs.targets.outputs.code == 'true'
+    if: >-
+      github.event_name != 'schedule' &&
+      (needs.targets.outputs.rust == 'true' ||
+       needs.targets.outputs.rust_lint == 'true' ||
+       needs.targets.outputs.ci_guards == 'true')
     needs: targets
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -263,7 +138,7 @@ jobs:
           persist-credentials: false
 
       - name: Free disk space
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
         run: bash scripts/ci-free-disk.sh
 
       - uses: ./.github/actions/setup
@@ -271,33 +146,66 @@ jobs:
           target: linux-x64
           variant: quality
           bun: "true"
+          bun_packages: "false"
+          save_cache: "false"
 
       - name: Check formatting
         if: ${{ !cancelled() }}
         run: cargo fmt --all -- --check
 
       - name: Verify Cargo.lock is up to date
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
         run: |
           cargo metadata --locked --format-version 1 > /dev/null
           git diff --exit-code -- Cargo.lock
 
       - name: Clippy (default features)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (workspace + voice)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
         run: cargo clippy --locked --workspace --all-targets --features voice -- -D warnings
 
       - name: Rustdoc build (warnings denied)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps --workspace --features voice
 
+      - name: Check npm launcher syntax and CI/release contract tests
+        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.ci_guards == 'true') }}
+        run: |
+          node --check npm/cataly/bin/cataly.js
+          cargo test --locked --no-fail-fast --test workflow_guards --test package --test release_ci --test ci_watch --test omp_follow --test publish
+
+  # TypeScript bridge typecheck, unit tests, dependency audit, and npm launcher syntax check.
+  # Runs standalone without Rust setup so extension-only changes finish in seconds.
+  extension:
+    name: Extension (Bun)
+    if: github.event_name != 'schedule' && needs.targets.outputs.extension == 'true'
+    needs: targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('extension/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Extension dependencies (Bun)
-        if: ${{ !cancelled() }}
         working-directory: extension
         run: bun install --frozen-lockfile
 
@@ -316,17 +224,15 @@ jobs:
         working-directory: extension
         run: bun audit --audit-level=critical
 
-      - name: Check npm launcher syntax and CI/release contract tests
+      - name: Check npm launcher syntax
         if: ${{ !cancelled() }}
-        run: |
-          node --check npm/cataly/bin/cataly.js
-          cargo test --locked --no-fail-fast --test workflow_guards --test package --test release_ci --test ci_watch --test omp_follow
+        run: node --check npm/cataly/bin/cataly.js
 
   # Advisories, bans, licenses and sources (cargo-deny 0.22.1, SHA-256 verified),
   # plus exact per-target dependency count ceilings (scripts/dependency-ceilings).
   deny:
     name: Cargo Deny & Dependency Ceilings
-    if: github.event_name != 'schedule' && needs.targets.outputs.code == 'true'
+    if: github.event_name != 'schedule' && needs.targets.outputs.deny == 'true'
     needs: targets
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -373,7 +279,7 @@ jobs:
   # Lints every GitHub Actions workflow (including embedded shellcheck) and all shell scripts.
   workflow-lint:
     name: Workflow Lint
-    if: github.event_name != 'schedule' && (needs.targets.outputs.workflows == 'true' || needs.targets.outputs.code == 'true')
+    if: github.event_name != 'schedule' && needs.targets.outputs.workflows == 'true'
     needs: targets
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -415,7 +321,7 @@ jobs:
   # Verifies PowerShell AST syntax under both Windows PowerShell 5.1 and PowerShell 7.
   powershell-syntax:
     name: PowerShell Syntax
-    if: github.event_name != 'schedule' && (needs.targets.outputs.powershell == 'true' || needs.targets.outputs.code == 'true')
+    if: github.event_name != 'schedule' && needs.targets.outputs.powershell == 'true'
     needs: targets
     runs-on: windows-latest
     timeout-minutes: 10
@@ -460,7 +366,7 @@ jobs:
   # Verifies UTF-8 encoding, relative Markdown links, and CHANGELOG.md / release-notes consistency.
   docs:
     name: Documentation Checks
-    if: github.event_name != 'schedule' && (needs.targets.outputs.docs == 'true' || needs.targets.outputs.code == 'true')
+    if: github.event_name != 'schedule' && needs.targets.outputs.docs == 'true'
     needs: targets
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -499,12 +405,15 @@ jobs:
         with:
           target: ${{ matrix.target }}
           variant: ${{ matrix.voice && 'voice' || '' }}
+          bun: "true"
+          bun_packages: ${{ (!matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true') && 'true' || 'false' }}
 
       - name: Format
-        if: ${{ !matrix.voice }}
+        if: ${{ !matrix.voice && matrix.target != 'linux-x64' }}
         run: cargo fmt --check
 
       - name: Clippy
+        if: ${{ matrix.target != 'linux-x64' }}
         run: |
           read -ra args <<< "$FEATURES"
           cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
@@ -530,17 +439,17 @@ jobs:
           cargo test --locked --no-fail-fast "${args[@]}"
 
       - name: Bridge dependencies (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() && !matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true' }}
         working-directory: extension
         run: bun install --frozen-lockfile
 
       - name: Bridge tests (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() && !matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true' }}
         working-directory: extension
         run: bun test
 
       - name: Bridge typecheck (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() && !matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true' }}
         working-directory: extension
         run: bun run typecheck
 
@@ -650,6 +559,9 @@ jobs:
         with:
           target: ${{ matrix.target }}
           variant: contract
+          bun: "true"
+          bun_packages: "false"
+          save_cache: ${{ matrix.omp_name == 'OMP' && 'auto' || 'false' }}
 
       - name: Restore stock OMP
         id: omp_cache
@@ -719,6 +631,7 @@ jobs:
           target: ${{ matrix.target }}
           variant: smoke
           bun: "false"
+          save_cache: "false"
 
       - name: Release build with a throwaway key, signed assets, install.sh, version and health
         if: runner.os != 'Windows'
@@ -776,6 +689,7 @@ jobs:
     needs:
       - targets
       - quality
+      - extension
       - deny
       - workflow-lint
       - powershell-syntax
@@ -787,33 +701,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Verify all executed gates passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: |
-          set -euo pipefail
-          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<< "$NEEDS" | sort
-          if [ "$(jq -r '.targets.result' <<< "$NEEDS")" != "success" ]; then
-            echo "::error::targets job did not succeed"
-            exit 1
-          fi
-          code="$(jq -r '.targets.outputs.code // ""' <<< "$NEEDS")"
-          docs_only="$(jq -r '.targets.outputs.docs_only // ""' <<< "$NEEDS")"
-          if [ "$code" != "true" ] && [ "$code" != "false" ]; then
-            echo "::error::targets produced invalid code='$code'"
-            exit 1
-          fi
-          if [ "$code" != "true" ] && [ "$docs_only" != "true" ]; then
-            echo "::error::targets skipped code gates without a docs_only classification"
-            exit 1
-          fi
-          succeeded="$(jq -r 'to_entries[] | select(.key != "targets" and .value.result == "success") | .key' <<< "$NEEDS")"
-          if [ -z "$succeeded" ]; then
-            echo "::error::every downstream gate was skipped; refusing empty pass"
-            exit 1
-          fi
-          bad="$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key):\(.value.result)"' <<< "$NEEDS")"
-          if [ -n "$bad" ]; then
-            echo "::error::downstream gate failure(s): $bad"
-            exit 1
-          fi
+        run: python3 scripts/ci-classify-changes.py --verify-needs
