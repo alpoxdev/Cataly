@@ -261,6 +261,60 @@ struct Target {
     noted: bool,
 }
 
+/// What changed during this posting pass. The destination pin is overwritten on the next
+/// attempt, and tells us neither why it moved nor whether the new post was a linked reply.
+struct RoomMove {
+    reason: String,
+    first: i64,
+    linked: Option<bool>,
+}
+
+impl RoomMove {
+    fn new(room: &str, what: &str, why: &str, first: i64) -> Self {
+        // Keep Telegram's API description in diagnostics, not in the lead's tool result.
+        let why = match why.split_once(": ") {
+            Some((status, _)) if status.starts_with("HTTP ") => status,
+            _ => why,
+        };
+        // Telegram accepts leading zeros. Even a very long spelling must leave room for why.
+        let display = if room.len() > 64 {
+            super::telegram::room_of(room).map(|(chat, topic)| match topic {
+                Some(topic) => format!("{chat}:{topic}"),
+                None => chat.to_string(),
+            })
+        } else {
+            None
+        };
+        let room = display.as_deref().unwrap_or(room);
+        let reason = format!("answer room {room} {what} ({why})");
+        Self {
+            reason: super::text::one_line(&secrets::mask_all(&reason), 400),
+            first,
+            linked: None,
+        }
+    }
+
+    fn report(
+        moved: Option<Self>,
+        room: &str,
+        mut result: Result<String, String>,
+    ) -> Result<String, String> {
+        let Some(change) = moved else {
+            return result;
+        };
+        let (Ok(text) | Err(text)) = &mut result;
+        let n = change.first + 1;
+        let _ = write!(text, "; {} from part {n}; ", change.reason);
+        if let Some(linked) = change.linked {
+            let how = if linked { " as a reply" } else { "" };
+            let _ = write!(text, "part {n} posted{how} in the request's room {room}");
+        } else {
+            let _ = write!(text, "switched to the request's room {room}");
+        }
+        result
+    }
+}
+
 /// The answer room of one request, shared by typing and posting: a found room (or none) is kept,
 /// a failed one is tried again, [`LOOKUP_TRIES`] lookups in all.
 type Lookup = Arc<tokio::sync::Mutex<LookupState>>;
@@ -452,7 +506,8 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             .map_err(|e| e.to_string())?;
         for control in &controls {
             // These receipts are already written, not requests to look up in the lead transcript.
-            self.post_parts(control, &control.message, false).await?;
+            self.post_parts(control, &control.message, false, &mut None)
+                .await?;
         }
         if let Some(restart_results) = self.core.store_answers(turn_over).await? {
             self.post_answers(&restart_results).await?;
@@ -463,13 +518,13 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
     async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
         let (posting, restart_sources) = self.core.posting(restart_results).await?;
-        for h in &posting {
-            if !self.post_parts(h, &h.message, true).await? {
+        for h in posting.iter().filter(|h| h.answer == "posting") {
+            if !self.post_parts(h, &h.message, true, &mut None).await? {
                 break;
             }
         }
         for (h, source) in restart_results.iter().zip(&restart_sources) {
-            if !self.post_parts(h, source, true).await? {
+            if !self.post_parts(h, source, true, &mut None).await? {
                 break;
             }
         }
@@ -522,14 +577,6 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         let text: &str = &masked;
         let (parts, files) = self.answer_parts(answer, text)?;
         let to = answer.to.as_deref().filter(|t| *t != room);
-        // A refused post never moves to the request's room on such a relay (Slack), so a room
-        // the bot cannot post in would hold its answers for good: none is taken.
-        if to.is_some() && !R::REFUSED_FALLBACK {
-            return Err(format!(
-                "room: an answer on {} goes only where the request is; nothing posted",
-                R::NAME
-            ));
-        }
         let named = self.core.named_answer_room(answer);
         if h.answer == "dropped" {
             return Err(format!("{tag} was deleted: nothing posted"));
@@ -651,8 +698,19 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             answer: "posting".into(),
             ..h
         };
-        self.post_parts(&posting, &posting.message, true).await?;
-        self.core.first_answer_outcome(&posting, count).await
+        let mut moved = None;
+        let result = match self
+            .post_parts(&posting, &posting.message, true, &mut moved)
+            .await
+        {
+            Ok(_) => {
+                self.core
+                    .first_answer_outcome(&posting, count, moved.is_some())
+                    .await
+            }
+            Err(why) => Err(why),
+        };
+        RoomMove::report(moved, &posting.room, result)
     }
 
     /// A later answer: stored as its own outbox entry ([`Core::store_follow_up`]) and posted now.
@@ -678,10 +736,19 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
             FollowUp::Stored(posting, source) => (posting, source),
             FollowUp::Posted(said) => return Ok(said),
         };
-        self.post_parts(&posting, &source, answers).await?;
-        self.core
-            .follow_up_outcome(&posting, &source, abandoned && answers)
+        let mut moved = None;
+        let result = match self
+            .post_parts(&posting, &source, answers, &mut moved)
             .await
+        {
+            Ok(_) => {
+                self.core
+                    .follow_up_outcome(&posting, &source, abandoned && answers)
+                    .await
+            }
+            Err(why) => Err(why),
+        };
+        RoomMove::report(moved, &posting.room, result)
     }
 
     /// Posts `part` in `room`, with the files it carries (EVR req. 68).
@@ -710,6 +777,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         source: &str,
         part: &PartRow,
         target: &mut Target,
+        movement: &mut Option<RoomMove>,
     ) -> Result<Option<PartOutcome>, String> {
         let may_move = !source.contains(PROMISE_OUTBOX);
         let duplicate_safe = R::REPEATABLE
@@ -777,6 +845,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 // The room bound to the request takes no posts at all (gone, locked, no access):
                 // this part and the rest go to the request's room, this part as the reply.
                 PartOutcome::Closed(why) if bound && may_move => {
+                    *movement = Some(RoomMove::new(room, "closed", &why, part.idx));
                     log::warn(
                         "answer room closed; the rest of the answer goes to the request's room",
                         &[
@@ -785,25 +854,22 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                             ("reason", &why),
                         ],
                     );
-                    let from = target.room.take().filter(|_| part.idx > 0);
                     *target = Target {
-                        room: None,
-                        moved_from: from,
-                        noted: false,
+                        moved_from: target.room.take().filter(|_| part.idx > 0),
+                        ..Target::default()
                     };
-                    self.core.set_target(source, target);
                 }
                 // Nothing was created there and nothing is in doubt: the first part goes as the
                 // linked reply in the request's room after all, with the same nonce.
                 PartOutcome::Rejected(why)
                     if bound && may_move && part.idx == 0 && R::REFUSED_FALLBACK =>
                 {
+                    *movement = Some(RoomMove::new(room, "refused the answer", &why, part.idx));
                     log::warn(
                         "answer room refused the answer; replying in the request's room",
                         &[("message", &h.message), ("reason", &why)],
                     );
                     *target = Target::default();
-                    self.core.set_target(source, target);
                 }
                 PartOutcome::Posted { id, linked } => {
                     // In the room bound to the request the first part answers it as a linked
@@ -817,6 +883,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 other => return Ok(Some(other)),
             }
+            self.core.set_target(source, target);
         }
     }
 
@@ -841,6 +908,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
 
     /// Posts the pending parts of one answer to `h` in order: the answer itself (`source` is its
     /// message) or a follow-up (its own source); `false` when it stopped on a failure. The
+    /// caller keeps the move even if a later outbox write fails. The
     /// answer's last part confirmed adds the done mark, when it `answers` the request (a timer
     /// occurrence's follow-up does not).
     async fn post_parts(
@@ -848,6 +916,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         h: &HandoffRow,
         source: &str,
         answers: bool,
+        moved: &mut Option<RoomMove>,
     ) -> Result<bool, String> {
         let parts = self.core.parts_of(&h.room, source).await?;
         if !parts.iter().any(|p| p.state == "pending") {
@@ -872,11 +941,15 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         for part in parts.iter().filter(|p| p.state == "pending") {
             // The hub's stop waits for this try and the store of its outcome.
             let _try = self.core.tries.read().await;
-            let Some(outcome) = self.post_part(h, source, part, &mut target).await? else {
+            let attempt = self.post_part(h, source, part, &mut target, moved);
+            let Some(outcome) = attempt.await? else {
                 return Ok(false);
             };
             match outcome {
                 PartOutcome::Posted { id, linked } => {
+                    if let Some(change) = moved.as_mut().filter(|m| m.first == part.idx) {
+                        change.linked = Some(linked);
+                    }
                     self.core
                         .record_posted_part(h, source, part, id, linked)
                         .await?;
@@ -2629,10 +2702,12 @@ impl<T: Runtime> Core<T> {
         &self,
         posting: &HandoffRow,
         count: usize,
+        moved: bool,
     ) -> Result<String, String> {
         let tag = tag(self.name, &posting.room, &posting.message);
         let now = self.handoff(&posting.room, &posting.message).await?;
         match now.map(|h| h.answer).as_deref() {
+            Some("posted") if moved => Ok(format!("answer to {tag} posted ({count} part(s))")),
             Some("posted") => Ok(format!(
                 "answer to {tag} posted as its reply ({count} part(s))"
             )),

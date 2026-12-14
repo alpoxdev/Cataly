@@ -329,7 +329,7 @@ params! {
     /// The text of the operation.
     TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires; decision.open: a short summary of what the owner must decide", [Lead, Lane], false;
     /// Another room to answer in.
-    ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question; decision.open: discord:<room> where you asked it, if not the message's room", [Lead], false;
+    ROOM: "room", Type::Text, "answer: Discord channel or thread ID without the discord: prefix, or Telegram chat[:topic]; omit on Slack; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question; decision.open: discord:<room> where you asked it, if not the message's room", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.

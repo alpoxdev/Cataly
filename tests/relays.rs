@@ -1016,6 +1016,66 @@ fn slack_threads_allowlist_acks_and_uploads() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn slack_answer_room_never_redirects_a_refused_or_missing_thread() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["slack"]);
+    lead_idle(&hub);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    for outcome in ["normal", "thread_not_found", "message_not_found", "limited"] {
+        let root = slack.say(
+            GEN,
+            fake_slack::OWNER,
+            &format!("<@{}> {outcome}", fake_slack::ACCOUNT),
+            None,
+        );
+        relay_delivered(&hub, "slack", GEN, &root);
+        let call = |room: &str| {
+            json!({
+                "op": "answer", "message":format!("slack:{GEN}/{root}"), "room":room, "text":outcome
+            })
+        };
+        let posts = || {
+            slack
+                .calls("chat.postMessage")
+                .into_iter()
+                .filter(|p| p.body["text"] == outcome)
+                .collect::<Vec<_>>()
+        };
+        if outcome == "normal" {
+            for room in ["slack:C0GEN", "C0GEN:bad", DM] {
+                let (said, error) = lead.tool(&call(room));
+                assert!(
+                    error && said.contains(room) && said.contains("nothing posted"),
+                    "{said}"
+                );
+            }
+            assert!(posts().is_empty());
+        } else if outcome == "limited" {
+            slack.limit_posts(1);
+        } else {
+            slack.fail_next_post(outcome);
+        }
+        let (said, error) = lead.tool(&call(GEN));
+        match outcome {
+            "normal" => assert!(!error && said.contains("posted as its reply"), "{said}"),
+            "limited" => assert!(!error && said.contains("retried by itself"), "{said}"),
+            _ => assert!(error && said.contains("deleted"), "{said}"),
+        }
+        assert!(!said.contains("request's room"), "{said}");
+        assert!(!posts().is_empty());
+        assert!(
+            posts()
+                .iter()
+                .all(|p| p.body["channel"] == GEN && p.body["thread_ts"] == root)
+        );
+    }
+    assert!(hub.stop().success());
+}
+
 /// A long answer to a mention at the top of a channel, and the lead's later turn, all go into the
 /// request's thread: no part reaches the channel top level.
 #[test]
@@ -2152,6 +2212,101 @@ fn a_hung_relay_never_delays_another() {
             .all(|(_, d)| *d < Duration::from_secs(3))
     );
     tg.set_hang(false);
+    assert!(hub.stop().success());
+}
+
+fn telegram_answer_hub(tg: &FakeTelegram, extra: &str) -> TestHub {
+    let mut hub = relay_hub(Some(tg), None, extra);
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["telegram"]);
+    tg.push(
+        "message",
+        FakeTelegram::message(21, FakeTelegram::dm(), 7, "answer elsewhere"),
+    );
+    relay_delivered(&hub, "telegram", "7", "21");
+    hub
+}
+
+#[test]
+fn telegram_answer_room_rejects_invalid_chat_ids_before_posting() {
+    let tg = FakeTelegram::start();
+    let mut hub = telegram_answer_hub(&tg, "chats = [9007199254740991]\n");
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let call = |room: &str| json!({"op":"answer", "message":"telegram:7/21", "room":room, "text":"answer"});
+    for room in ["0", "0:5", "9007199254740992", "-9007199254740992:5"] {
+        let (said, error) = lead.tool(&call(room));
+        assert!(
+            error && said.contains(room) && said.contains("nothing posted"),
+            "{said}"
+        );
+    }
+    assert!(tg.calls("sendMessage").is_empty());
+    let (said, error) = lead.tool(&call("9007199254740991"));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    let sent = tg.calls("sendMessage");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["chat_id"], 9_007_199_254_740_991_i64);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_answer_room_distinguishes_bad_topics_from_refused_posts() {
+    let tg = FakeTelegram::start();
+    let mut hub = telegram_answer_hub(&tg, "");
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let call = |room: &str, text: &str| {
+        json!({
+            "op":"answer", "message":"telegram:7/21", "room":room, "text":text
+        })
+    };
+    for room in ["telegram:7", "-100:0", "-100:-5", "7:", ":1", "1:2:3"] {
+        let (said, error) = lead.tool(&call(room, "answer"));
+        assert!(
+            error
+                && said.contains(room)
+                && said.contains("<chat>")
+                && said.contains("nothing posted"),
+            "{said}"
+        );
+    }
+    assert!(tg.calls("sendMessage").is_empty());
+    let (said, error) = lead.tool(&call("-100:5", "answer"));
+    assert!(
+        !error && said.contains("posted as its reply") && !said.contains("refused"),
+        "{said}"
+    );
+    let sent = tg.calls("sendMessage");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["chat_id"], -100);
+    assert_eq!(sent[0].body["message_thread_id"], 5);
+    // Telegram reports even a forbidden chat as a rejection, not Discord's Closed.
+    for (room, status, reason) in [
+        ("-200", None, "not the owner's DM"),
+        ("-100:5", Some(400), "HTTP 400"),
+        ("-100:5", Some(403), "HTTP 403"),
+    ] {
+        if let Some(code) = status {
+            tg.script_send(code);
+        }
+        let (said, error) = lead.tool(&call(room, reason));
+        assert!(
+            !error && said.contains(&format!("room {room} refused")) && said.contains(reason),
+            "{said}"
+        );
+        assert!(
+            said.contains("as a reply in the request's room 7") && !said.contains("scripted"),
+            "{said}"
+        );
+        let replies = tg_replies_to(&tg, 21);
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|p| p.body["text"] == reason && p.body["chat_id"] == 7)
+                .count(),
+            1
+        );
+    }
     assert!(hub.stop().success());
 }
 
