@@ -176,16 +176,13 @@ fn wizard_key(text: &str, default: &Path, provider: &str) -> Result<(PathBuf, bo
     let dedicated = default.with_file_name(format!("voice-key-{provider}"));
     let exists = |p: &Path| p.try_exists().map_err(|e| Failure::Refused(e.to_string()));
     let settings = table(text);
-    if provider_in(text).as_deref().unwrap_or("openai") == provider {
-        let explicit = settings
-            .get("key_file")
-            .and_then(toml::Value::as_str)
-            .map(|p| Path::new(p.trim()));
+    if provider_in(&settings) == Some(provider) {
+        let explicit = configured_key(&settings)?;
         if settings.contains_key("api_base") {
             let path = explicit.ok_or_else(|| {
                 Failure::Refused("Custom voice endpoint: set [voice] key_file explicitly.".into())
             })?;
-            if !path.is_absolute() || !exists(path)? {
+            if !exists(path)? {
                 return Err(Failure::Refused(
                     "Custom voice endpoint: key_file must name an existing private key file."
                         .into(),
@@ -221,7 +218,7 @@ pub(super) fn decide(
     term: Option<&super::setup::Terminal>,
 ) -> Result<(String, Option<Pending>), Failure> {
     let flag = switch(p, "--voice")?;
-    if p.value("--voice-auto-join").is_some() && provider(p, &text)? != "codex" {
+    if p.value("--voice-auto-join").is_some() && provider(p, &table(&text))? != "codex" {
         return Err(Failure::Usage(
             "--voice-auto-join requires --voice-provider codex or a saved Codex provider".into(),
         ));
@@ -251,13 +248,14 @@ pub(super) fn decide(
         }
     }
     if flag.is_none() && first_discord {
-        if provider(p, &text)? != "codex"
+        let selected = provider(p, &table(&text))?;
+        if selected != "codex"
             && p.value("--voice-key-file").is_none()
             && !in_file(&text, SECTION, "key_file")
             && matches!(default_key(paths).try_exists(), Ok(false))
         {
             // Tuning is not a request to enable voice, but invalid tuning must still fail.
-            let gemini = provider(p, &text)? == "gemini";
+            let gemini = selected == "gemini";
             let _ = caps(p)?;
             if p.value("--voice-channel").is_some()
                 && let Some(d) = discord
@@ -347,7 +345,8 @@ fn turn_on(
     mode: Mode,
 ) -> Result<(String, Option<Pending>), Failure> {
     let fill = !matches!(mode, Mode::Tune);
-    let selected = provider(p, &text)?;
+    let settings = table(&text);
+    let selected = provider(p, &settings)?;
     let gemini = selected == "gemini";
     let codex = selected == "codex";
     let auto_join = switch(p, "--voice-auto-join")?;
@@ -358,12 +357,9 @@ fn turn_on(
     }
     // A switch whenever the flag names another provider than the file's (absent means OpenAI);
     // a value voice would refuse is replaced too.
-    let configured = table(&text)
-        .get("provider")
-        .and_then(toml::Value::as_str)
-        .map(str::to_string);
-    let switching = is_switching(p.value("--voice-provider"), configured.as_deref(), selected);
-    let old_codex = provider_in(&text).as_deref() == Some("codex");
+    let configured = provider_in(&settings);
+    let switching = configured != Some(selected);
+    let old_codex = configured == Some("codex");
     let starting = starting_provider(selected)?;
     let Some(d) = discord else {
         return Err(Failure::Refused(
@@ -375,7 +371,10 @@ fn turn_on(
         #[cfg(feature = "voice")]
         Mode::NewKey(path, value) => (Some(path.clone()), Some((path, value))),
         _ if codex => (None, None),
-        Mode::Enable | Mode::Tune => (key_file(p, paths, &text, fill || old_codex, gemini)?, None),
+        Mode::Enable | Mode::Tune => (
+            key_file(p, paths, &settings, fill || old_codex, gemini)?,
+            None,
+        ),
     };
     if fill && !enabled(&text) {
         text = set_voice_setting(&text, "enabled", "true").map_err(Failure::Refused)?;
@@ -385,7 +384,7 @@ fn turn_on(
     if fill || p.value("--voice-channel").is_some() {
         let (id, shown) = match &chosen {
             Channel::Keep => {
-                let set = table(&text)
+                let set = settings
                     .get("voice_channel")
                     .and_then(toml::Value::as_str)
                     .map(str::trim)
@@ -529,8 +528,9 @@ fn describe(
             .home()
             .map_or_else(|| format!("#{}", setup_discord::LEAD), |h| format!("#{h}"))
     };
-    let gemini = gemini_in(text);
-    let codex = provider_in(text).as_deref() == Some("codex");
+    let provider = provider_in(&v);
+    let gemini = provider == Some("gemini");
+    let codex = provider == Some("codex");
     let models = if codex {
         "Codex subscription".into()
     } else if gemini {
@@ -592,36 +592,26 @@ fn describe(
     ));
 }
 
-fn provider_in(text: &str) -> Option<String> {
-    table(text)
-        .get("provider")
-        .and_then(toml::Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
+fn provider_name(raw: &str) -> Option<&'static str> {
+    let name = raw.trim();
+    ["openai", "gemini", "codex"]
+        .into_iter()
+        .find(|p| name.eq_ignore_ascii_case(p))
 }
 
-fn is_switching(flag: Option<&str>, configured: Option<&str>, selected: &str) -> bool {
-    flag.is_some()
-        && configured
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-            .unwrap_or("openai")
-            != selected
+/// Only an absent provider defaults to `OpenAI`. A malformed value needs a switch to repair it.
+fn provider_in(settings: &toml::Table) -> Option<&'static str> {
+    match settings.get("provider") {
+        None => Some("openai"),
+        Some(value) => provider_name(value.as_str()?),
+    }
 }
 
 /// Which provider the run selects: `--voice-provider`, else what the file says.
-fn provider(p: &Parsed, text: &str) -> Result<&'static str, Failure> {
-    let selected = p
-        .value("--voice-provider")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .or_else(|| provider_in(text));
-    match selected.as_deref() {
-        None | Some("openai") => Ok("openai"),
-        Some("gemini") => Ok("gemini"),
-        Some("codex") => Ok("codex"),
-        Some(_) => Err(Failure::Usage(
-            "--voice-provider: expected openai, gemini or codex".into(),
-        )),
-    }
+fn provider(p: &Parsed, settings: &toml::Table) -> Result<&'static str, Failure> {
+    p.value("--voice-provider")
+        .map_or_else(|| provider_in(settings), provider_name)
+        .ok_or_else(|| Failure::Usage("--voice-provider: expected openai, gemini or codex".into()))
 }
 
 /// The caps named by the flags, validated even when a first setup has no default key.
@@ -647,11 +637,6 @@ fn caps(p: &Parsed) -> Result<(Option<u32>, Option<f64>), Failure> {
         })
         .transpose()?;
     Ok((minutes, usd))
-}
-
-/// Whether the file's voice runs on Gemini.
-fn gemini_in(text: &str) -> bool {
-    provider_in(text).as_deref() == Some("gemini")
 }
 
 /// Moves the file's voice to the other provider: its models, voice and prices become that
@@ -728,19 +713,12 @@ enum Channel {
     Create(String),
 }
 
-fn channel_flag(p: &Parsed) -> Result<Option<&str>, Failure> {
-    p.value("--voice-channel")
-        .map(|raw| {
-            let trimmed = raw.trim();
-            (!trimmed.is_empty()).then_some(trimmed).ok_or_else(|| {
-                Failure::Usage("--voice-channel: expected a channel ID or name".into())
-            })
-        })
-        .transpose()
+fn channel_flag(p: &Parsed) -> Option<&str> {
+    p.value("--voice-channel").map(str::trim)
 }
 
 fn channel(p: &Parsed, text: &str, d: &Discord, fill: bool) -> Result<Channel, Failure> {
-    let flag = channel_flag(p)?;
+    let flag = channel_flag(p);
     if flag.is_none() && (!fill || in_file(text, SECTION, "voice_channel")) {
         return Ok(Channel::Keep);
     }
@@ -796,24 +774,31 @@ fn channel(p: &Parsed, text: &str, d: &Discord, fill: bool) -> Result<Channel, F
     }
 }
 
+/// The runtime uses this exact absolute path, including any spaces in the filename.
+fn configured_key(settings: &toml::Table) -> Result<Option<&Path>, Failure> {
+    let Some(value) = settings.get("key_file") else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .map(Some)
+        .ok_or_else(|| Failure::Refused("[voice] key_file must be an absolute path.".into()))
+}
+
 /// The key file to write, if one is to be written. Turning voice on needs the file to exist,
 /// owner-only; without one the run stops here, before anything is enabled.
 fn key_file(
     p: &Parsed,
     paths: &Paths,
-    text: &str,
+    settings: &toml::Table,
     fill: bool,
     gemini: bool,
 ) -> Result<Option<PathBuf>, Failure> {
     let whose = if gemini { "Gemini" } else { "OpenAI" };
     if let Some(flag) = p.value("--voice-key-file") {
-        let trimmed = flag.trim();
-        if trimmed.is_empty() {
-            return Err(Failure::Usage(
-                "--voice-key-file: expected a file path".into(),
-            ));
-        }
-        let path = std::path::absolute(trimmed)
+        let path = std::path::absolute(flag)
             .map_err(|e| Failure::Usage(format!("--voice-key-file: {e}")))?;
         check_key(&path, whose)?;
         return Ok(Some(path));
@@ -821,12 +806,8 @@ fn key_file(
     if !fill {
         return Ok(None);
     }
-    if let Some(set) = table(text)
-        .get("key_file")
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-    {
-        check_key(Path::new(set), whose)?;
+    if let Some(set) = configured_key(settings)? {
+        check_key(set, whose)?;
         return Ok(None);
     }
     let default = default_key(paths);
@@ -1167,32 +1148,30 @@ mod core_tests {
 
     #[test]
     fn provider_and_caps_trim_and_casefold_flags_and_file_values() {
+        let openai = table("[voice]\nprovider = ' OpenAI '\n");
+        let select = |name| provider(&parsed(&["--voice-provider", name]), &openai).ok();
+        assert_eq!(select(" OpenAI "), Some("openai"));
+        assert_eq!(select(" GEMINI "), Some("gemini"));
+        assert_eq!(select(" \tCodex "), Some("codex"));
+        assert!(matches!(
+            provider(&parsed(&[]), &table("[voice]\nprovider = \"   \"\n")),
+            Err(Failure::Usage(_))
+        ));
+        assert_eq!(provider_in(&openai), select(" openai "));
+        assert_ne!(provider_in(&openai), select(" Gemini "));
+        let malformed = table("[voice]\nprovider = 42\n");
+        assert_eq!(provider_in(&malformed), None);
         assert_eq!(
-            provider(&parsed(&["--voice-provider", " OpenAI "]), "").ok(),
+            provider(&parsed(&["--voice-provider", "openai"]), &malformed).ok(),
             Some("openai")
         );
         assert_eq!(
-            provider(&parsed(&["--voice-provider", " GEMINI "]), "").ok(),
-            Some("gemini")
-        );
-        assert_eq!(
-            provider(&parsed(&["--voice-provider", " \tCodex "]), "").ok(),
-            Some("codex")
-        );
-        assert!(matches!(
-            provider(&parsed(&[]), "[voice]\nprovider = \"   \"\n"),
-            Err(Failure::Usage(_))
-        ));
-        assert!(!is_switching(Some(" openai "), Some(" OpenAI "), "openai"));
-        assert!(is_switching(Some(" Gemini "), Some(" OpenAI "), "gemini"));
-        assert_eq!(
-            channel_flag(&parsed(&["--voice-channel", " General "])).ok(),
-            Some(Some("General"))
+            channel_flag(&parsed(&["--voice-channel", " General "])),
+            Some("General")
         );
 
         let toml = "[voice]\nprovider = \" Gemini \"\ntransport = \" WebRTC \"\n";
-        assert_eq!(provider(&parsed(&[]), toml).ok(), Some("gemini"));
-        assert!(gemini_in(toml));
+        assert_eq!(provider(&parsed(&[]), &table(toml)).ok(), Some("gemini"));
         let cleaned = switched(toml.to_string(), true, &[]).unwrap();
         assert!(!table(&cleaned).contains_key("transport"));
 
@@ -1209,9 +1188,13 @@ mod core_tests {
     }
 
     #[test]
-    fn padded_key_file_flag_and_config_values_trim() {
-        let dir = crate::sys::fs::tests::scratch("setup-voice-key-trim");
-        let secret = dir.join("voice-key");
+    fn key_file_flag_and_config_keep_filename_spaces() {
+        let dir = crate::sys::fs::tests::scratch("setup-voice-key");
+        let secret = dir.join(if cfg!(unix) {
+            "voice key "
+        } else {
+            "voice key"
+        });
         crate::sys::fs::create_atomic(&secret, b"sk-test").unwrap();
         let home = dir.join("home");
         let paths = Paths::resolve(
@@ -1220,12 +1203,12 @@ mod core_tests {
         )
         .unwrap();
 
-        let padded_flag = format!(" {} ", secret.display());
+        let name = secret.to_str().unwrap();
         assert_eq!(
             key_file(
-                &parsed(&["--voice-key-file", &padded_flag]),
+                &parsed(&["--voice-key-file", name]),
                 &paths,
-                "",
+                &toml::Table::new(),
                 true,
                 false,
             )
@@ -1233,9 +1216,9 @@ mod core_tests {
             Some(Some(secret.clone()))
         );
 
-        let padded_cfg = format!("[voice]\nkey_file = ' {} '\n", secret.display());
+        let cfg = format!("[voice]\nkey_file = {}\n", toml_string(name));
         assert_eq!(
-            key_file(&parsed(&[]), &paths, &padded_cfg, true, false).ok(),
+            key_file(&parsed(&[]), &paths, &table(&cfg), true, false).ok(),
             Some(None)
         );
     }
