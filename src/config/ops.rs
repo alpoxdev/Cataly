@@ -131,16 +131,21 @@ pub(super) fn parse(
     }
     if let Some(mut a) = o.table(errors, "accounts") {
         for (account, value) in a.entries() {
+            let key = account.trim();
             let name = value.as_str().map_or_default(str::trim);
             // Shown the same on the panel and in event text, which blanks these characters.
             let fits = !name.is_empty()
                 && name.chars().count() <= ACCOUNT_NAME_MAX
                 && !name.chars().any(crate::jobs::event::blanked);
-            if account.trim().is_empty() {
-                errors.push(a.error(account, "needs an email or account ID as its key"));
+            if key.is_empty() || key.chars().any(crate::jobs::event::blanked) {
+                errors.push(a.error(
+                    account,
+                    "needs a single-line email or account ID as its key",
+                ));
+            } else if ops.accounts.contains_key(key) {
+                errors.push(a.error(account, "duplicate account entry"));
             } else if fits {
-                ops.accounts
-                    .insert(account.trim().to_string(), name.to_string());
+                ops.accounts.insert(key.to_string(), name.to_string());
             } else {
                 errors.push(a.error(
                     account,
@@ -154,8 +159,24 @@ pub(super) fn parse(
 
 /// An image path setting: absolute, or from the hub's home folder as `~/…`.
 fn image_path(errors: &mut Vec<ConfigError>, o: &mut Section<'_>, key: &str) -> Option<PathBuf> {
-    let text = o.string(errors, key)?;
-    if Path::new(text).is_absolute() || text.starts_with("~/") {
+    let text = o.string(errors, key)?.trim();
+    if text.chars().any(char::is_control)
+        || text.ends_with(['/', '\\'])
+        || Path::new(text)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        errors.push(o.error(
+            key,
+            "must be a single-line absolute path or ~/ path without '..'",
+        ));
+        return None;
+    }
+    let rest_valid = text
+        .strip_prefix("~/")
+        .is_some_and(|rest| !rest.is_empty() && Path::new(rest).file_name().is_some());
+    let abs_valid = Path::new(text).is_absolute() && Path::new(text).file_name().is_some();
+    if abs_valid || rest_valid {
         return Some(PathBuf::from(text));
     }
     errors.push(o.error(key, "must be an absolute path or start with ~/"));
@@ -222,8 +243,19 @@ mod tests {
                 "{bad}: {errors:?}"
             );
         }
-        let errors = config::parse("[ops.accounts]\n\" \" = \"x\"\n").unwrap_err();
-        assert!(errors.iter().any(|e| e.path.starts_with("ops.accounts.")));
+        for bad_key in ["\" \" = \"x\"", "\"me\\n@example.com\" = \"work\""] {
+            let errors = config::parse(&format!("[ops.accounts]\n{bad_key}\n")).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.path.starts_with("ops.accounts.")),
+                "{bad_key}: {errors:?}"
+            );
+        }
+        let dup =
+            config::parse("[ops.accounts]\n\"a-2\" = \"one\"\n\" a-2 \" = \"two\"\n").unwrap_err();
+        assert!(
+            dup.iter().any(|e| e.path.starts_with("ops.accounts.")),
+            "{dup:?}"
+        );
     }
 
     #[test]
@@ -232,7 +264,7 @@ mod tests {
         assert_eq!(config::parse("").unwrap().ops.thumbnail, None);
         let banner = format!("{}/srv/skin/banner.png", config::tests::PATH_PREFIX);
         let c = config::parse(&format!(
-            "[ops]\nbanner = \"{banner}\"\nthumbnail = \"~/skin/thumb.jpg\"\n",
+            "[ops]\nbanner = \"{banner}\"\nthumbnail = \" ~/skin/thumb.jpg \"\n",
         ))
         .unwrap();
         assert_eq!(c.ops.banner.as_deref(), Some(Path::new(&banner)));
@@ -240,6 +272,10 @@ mod tests {
             c.ops.thumbnail.as_deref(),
             Some(Path::new("~/skin/thumb.jpg"))
         );
+        let root_dir = format!("{}/", config::tests::PATH_PREFIX);
+        let trailing = format!("{}/srv/skin/", config::tests::PATH_PREFIX);
+        let traversal = format!("{}/srv/../secret.png", config::tests::PATH_PREFIX);
+        let newline = format!("{}/srv/a\\nb.png", config::tests::PATH_PREFIX);
         for bad in ["banner", "thumbnail"] {
             let errors =
                 config::parse(&format!("[ops]\n{bad} = \"skin/{bad}.png\"\n")).unwrap_err();
@@ -249,8 +285,22 @@ mod tests {
                     .any(|e| e.path == format!("ops.{bad}") && e.message.contains("absolute path")),
                 "{errors:?}"
             );
-            let errors = config::parse(&format!("[ops]\n{bad} = \"\"\n")).unwrap_err();
-            assert!(errors.iter().any(|e| e.path == format!("ops.{bad}")));
+            for invalid in [
+                "~/",
+                "~/skin/",
+                "~/../secret.png",
+                &root_dir,
+                &trailing,
+                &traversal,
+                &newline,
+                "",
+            ] {
+                let errors = config::parse(&format!("[ops]\n{bad} = \"{invalid}\"\n")).unwrap_err();
+                assert!(
+                    errors.iter().any(|e| e.path == format!("ops.{bad}")),
+                    "{bad}={invalid}: {errors:?}"
+                );
+            }
             let errors = config::parse(&format!("[ops]\n{bad} = 3\n")).unwrap_err();
             assert!(errors.iter().any(|e| e.path == format!("ops.{bad}")));
         }
