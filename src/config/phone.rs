@@ -275,8 +275,6 @@ fn clean_line(text: &str) -> bool {
 /// A model or voice name: 1 to 100 letters, digits, `.`, `-`, `_` or `/`.
 fn valid_name(text: &str) -> bool {
     (1..=100).contains(&text.len())
-        && !text.starts_with('/')
-        && !text.ends_with('/')
         && !text
             .split('/')
             .any(|p| p.is_empty() || matches!(p, "." | ".."))
@@ -437,8 +435,7 @@ fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSetti
         out.keep_days = u32::try_from(n).unwrap_or(defaults::KEEP_DAYS);
     }
     if let Some(program) = s.string(errors, "cloudflared") {
-        let program = program.trim();
-        if program.is_empty() || !clean_line(program) {
+        if program.trim().is_empty() || !clean_line(program) {
             errors.push(s.error("cloudflared", "expected the program's name or path"));
         } else {
             out.cloudflared = program.to_string();
@@ -597,6 +594,6 @@ mod tests {
         );
         assert!(ok.refused.is_empty(), "{:?}", ok.refused);
         assert_eq!(ok.settings.call_for, ["urgent deploy"]);
-        assert_eq!(ok.settings.cloudflared, "cloudflared");
+        assert_eq!(ok.settings.cloudflared, "  cloudflared  ");
     }
 }
