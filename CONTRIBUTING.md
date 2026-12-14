@@ -80,7 +80,7 @@ with its cache per `extension/bun.lock`.
   (default and `--workspace --features voice`), `cargo doc` with `RUSTDOCFLAGS=-D warnings`, Bun
   extension install/typecheck/tests/`bun audit --audit-level=critical`,
   `node --check npm/cataly/bin/cataly.js`, and the CI/packaging Rust tests (`workflow_guards`,
-  `package`, `release_ci`, `ci_watch`, `omp_follow`).
+  `package`, `release_ci`, `release_publish`, `ci_watch`, `omp_follow`).
 - `Cargo Deny & Dependency Ceilings`: advisories, bans, licences and sources (cargo-deny 0.22.1,
   verified by SHA-256), then `scripts/dependency-count.sh` against `scripts/dependency-ceilings`. A
   pull request that changes a count updates `scripts/dependency-ceilings` and `docs/third-party.md`

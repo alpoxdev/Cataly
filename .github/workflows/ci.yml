@@ -320,7 +320,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node --check npm/cataly/bin/cataly.js
-          cargo test --locked --no-fail-fast --test workflow_guards --test package --test release_ci --test ci_watch --test omp_follow
+          cargo test --locked --no-fail-fast --test workflow_guards --test package --test release_ci --test release_publish --test ci_watch --test omp_follow
 
   # Advisories, bans, licenses and sources (cargo-deny 0.22.1, SHA-256 verified),
   # plus exact per-target dependency count ceilings (scripts/dependency-ceilings).

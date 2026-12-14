@@ -181,3 +181,7 @@ All three release/publishing workflows default manual dispatches to safe dry run
 5. Inspect the `release` workflow summary and GitHub Release page. If `RELEASE_DRAFT_ONLY=true` or
    `CATALY_RELEASE_SIGNING_KEY` is stored offline, either publish after signing or use the local
    fallback `sh scripts/publish.sh <version>` described in [`CONTRIBUTING.md`](../CONTRIBUTING.md#releasing).
+6. Rerunning `release.yml` for a tag whose GitHub Release is already published fails before any
+   write: `scripts/release-publish.sh` reads the release state first and never edits the notes or
+   replaces the assets of a published release, whether the rerun is signed, unsigned, or draft-only.
+   Release a new version instead, or move the release back to Draft by hand before rerunning.
