@@ -132,7 +132,7 @@ fn discover(t: &mut Tick<'_>, listed: &[Listed], listed_closed: &HashMap<&str, b
                     .with("title", one_line(&pr.title, TITLE_MAX))
                     .with("state", &pr.state)
                     .with("author", one_line(&pr.author, 40))
-                    .with("url", safe_https_url(&pr.url)),
+                    .with("url", pr::link(Some(&pr.url))),
             );
         }
     }
@@ -190,20 +190,9 @@ fn notify(t: &mut Tick<'_>, g: &Github, notices: &[Value]) {
     }
 }
 
-fn safe_https_url(url: &str) -> &str {
-    let trimmed = url.trim();
-    if trimmed.starts_with("https://")
-        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        trimmed
-    } else {
-        "-"
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{NOTICE, notify, safe_https_url};
+    use super::{NOTICE, notify, pr};
     use crate::config::owner::{Github, Own, WatchedRepo};
     use crate::jobs::memory::Memory;
     use crate::jobs::owner::Tick;
@@ -212,12 +201,12 @@ mod tests {
     #[test]
     fn safe_https_url_trims_and_rejects_whitespace_or_control_chars() {
         assert_eq!(
-            safe_https_url("  https://github.com/vntrevx/Cataly/pull/1  "),
+            pr::link(Some("  https://github.com/vntrevx/Cataly/pull/1  ")),
             "https://github.com/vntrevx/Cataly/pull/1"
         );
-        assert_eq!(safe_https_url("https://github.com/a b"), "-");
-        assert_eq!(safe_https_url("https://github.com/a\nb"), "-");
-        assert_eq!(safe_https_url("http://github.com/a"), "-");
+        assert_eq!(pr::link(Some("https://github.com/a b")), "-");
+        assert_eq!(pr::link(Some("https://github.com/a\nb")), "-");
+        assert_eq!(pr::link(Some("http://github.com/a")), "-");
     }
 
     #[test]
