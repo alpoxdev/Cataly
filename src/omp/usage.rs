@@ -261,11 +261,12 @@ fn instant_ms(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
         // Values below 10^11 are seconds (until the year 5138).
         let scaled = if n < 1e11 { n * 1000.0 } else { n };
-        if scaled < 9.0e18 {
-            #[allow(clippy::cast_possible_truncation)]
-            return Some(scaled as i64);
-        }
-        return None;
+        // Use the same timestamp range as the text form, rejecting saturated casts.
+        #[allow(clippy::cast_possible_truncation)]
+        let ms = scaled as i64;
+        return jiff::Timestamp::from_millisecond(ms)
+            .ok()
+            .map(jiff::Timestamp::as_millisecond);
     }
     v.as_str()
         .and_then(|s| s.parse::<jiff::Timestamp>().ok())
@@ -317,7 +318,8 @@ fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, S
             .and_then(Value::as_f64)
             .filter(|f| f.is_finite() && *f >= 0.0)
             .map(|f| f * 100.0),
-    };
+    }
+    .filter(|percent| percent.is_finite());
     let reset_ms = first(
         limit,
         &[
