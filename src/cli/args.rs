@@ -424,9 +424,36 @@ fn command(first: &str, words: &[String]) -> Result<&'static Spec, String> {
 /// Parses the words after the program name; the error is the one-line refusal.
 pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
     let first = match words.first().map(String::as_str) {
-        None | Some("help" | "--help" | "-h") => return Ok(Invocation::Help(None)),
+        None | Some("--help" | "-h") => return Ok(Invocation::Help(None)),
+        Some("help") => {
+            let rest_words = words.get(1..).unwrap_or_default();
+            let Some(sub_first) = rest_words.first().map(String::as_str) else {
+                return Ok(Invocation::Help(None));
+            };
+            if let Ok(spec) = command(sub_first, rest_words)
+                && rest_words.len() == spec.path.len()
+            {
+                return Ok(Invocation::Help(Some(spec)));
+            }
+            if rest_words.len() == 1 && COMMANDS.iter().any(|c| c.path.first() == Some(&sub_first))
+            {
+                return Ok(Invocation::Help(None));
+            }
+            return Err(format!(
+                "unknown command '{}'; see cataly --help",
+                rest_words.join(" ")
+            ));
+        }
         Some(first) => first,
     };
+    if words.len() == 2 && matches!(words.get(1).map(String::as_str), Some("--help" | "-h")) {
+        if let Some(spec) = COMMANDS.iter().find(|c| c.path == [first]) {
+            return Ok(Invocation::Help(Some(spec)));
+        }
+        if COMMANDS.iter().any(|c| c.path.first() == Some(&first)) {
+            return Ok(Invocation::Help(None));
+        }
+    }
     let spec = command(first, words)?;
     let mut parsed = Parsed {
         spec,
@@ -450,6 +477,9 @@ pub(crate) fn parse(words: &[String]) -> Result<Invocation, String> {
             }
             parsed.values.push((name, value.clone()));
         } else if let Some(name) = spec.flags.iter().find(|f| **f == word) {
+            if parsed.flag(name) {
+                return Err(format!("{word} given twice"));
+            }
             parsed.flags.push(name);
         } else if word.starts_with('-') && word.len() > 1 {
             return Err(format!("unknown flag {word} for '{}'", spec.path.join(" ")));
@@ -575,6 +605,8 @@ mod tests {
                 &["events", "--limit", "1", "--limit", "2"][..],
                 "given twice",
             ),
+            (&["events", "--json", "--json"][..], "--json given twice"),
+            (&["launch", "--help"][..], "unknown command 'launch --help'"),
         ] {
             let err = parse(&words(input)).unwrap_err();
             assert!(err.contains(needle), "{input:?}: {err}");
@@ -593,6 +625,18 @@ mod tests {
             Invocation::Help(h) => assert!(usage(h).starts_with("cataly job run <name>")),
             Invocation::Run(_) => panic!("help expected"),
         }
+        match parse(&words(&["help", "job", "run"])).unwrap() {
+            Invocation::Help(Some(spec)) => assert_eq!(spec.path, ["job", "run"]),
+            other => panic!("expected command-specific help, got {other:?}"),
+        }
+        assert!(matches!(
+            parse(&words(&["worker", "--help"])).unwrap(),
+            Invocation::Help(None)
+        ));
+        assert!(matches!(
+            parse(&words(&["help", "worker"])).unwrap(),
+            Invocation::Help(None)
+        ));
         assert!(usage(None).contains("config check"));
     }
 }
