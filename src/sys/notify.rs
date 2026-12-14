@@ -19,11 +19,14 @@ impl Notifier {
     pub(crate) fn from_env() -> Self {
         let socket = std::env::var_os("NOTIFY_SOCKET").and_then(|s| s.into_string().ok());
         let watchdog_usec = std::env::var("WATCHDOG_USEC").ok();
-        let watchdog_pid = std::env::var("WATCHDOG_PID").ok();
+        // A present but non-UTF-8 PID is invalid, not an absent PID.
+        let watchdog_pid = std::env::var_os("WATCHDOG_PID");
         Self::from_env_vars(
             socket.as_deref(),
             watchdog_usec.as_deref(),
-            watchdog_pid.as_deref(),
+            watchdog_pid
+                .as_deref()
+                .map(|p| p.to_str().unwrap_or_default()),
             std::process::id(),
         )
     }
@@ -78,17 +81,16 @@ impl Notifier {
 }
 
 fn address(path: &str) -> Option<SocketAddr> {
-    let path = path.trim();
-    if path.is_empty() {
-        return None;
-    }
+    // A socket address is exact: trimming can turn a relative path into an absolute one.
     if let Some(name) = path.strip_prefix('@') {
         if name.is_empty() {
             return None;
         }
         abstract_address(name)
-    } else {
+    } else if path.starts_with('/') {
         SocketAddr::from_pathname(path).ok()
+    } else {
+        None
     }
 }
 
@@ -149,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn small_watchdog_floor_and_socket_trim_and_empty_guards() {
+    fn small_watchdog_floor_and_exact_socket_addresses() {
         let dir = scratch("notify-edge");
         let path = dir.join("n.sock");
         let _server = UnixDatagram::bind(&path).unwrap();
@@ -158,11 +160,7 @@ mod tests {
         assert_eq!(tiny.watchdog_interval(), Some(Duration::from_micros(1)));
 
         let padded = format!("  {} \n", path.display());
-        let trimmed = Notifier::new(Some(&padded), Some(4_000_000));
-        assert!(trimmed.target.is_some());
-        assert_eq!(trimmed.watchdog_interval(), Some(Duration::from_secs(2)));
-
-        for invalid in ["", "   ", "@", " @ "] {
+        for invalid in ["", "   ", "@", " @ ", padded.as_str()] {
             let n = Notifier::new(Some(invalid), Some(4_000_000));
             assert!(n.target.is_none(), "{invalid:?} should be rejected");
             assert_eq!(n.watchdog_interval(), None);
