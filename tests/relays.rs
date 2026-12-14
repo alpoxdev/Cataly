@@ -2215,10 +2215,8 @@ fn a_hung_relay_never_delays_another() {
     assert!(hub.stop().success());
 }
 
-#[test]
-fn telegram_answer_room_distinguishes_bad_topics_from_refused_posts() {
-    let tg = FakeTelegram::start();
-    let mut hub = relay_hub(Some(&tg), None, "");
+fn telegram_answer_hub(tg: &FakeTelegram, extra: &str) -> TestHub {
+    let mut hub = relay_hub(Some(tg), None, extra);
     hub.tool_answers();
     hub.start();
     ready(&hub, &["telegram"]);
@@ -2227,6 +2225,35 @@ fn telegram_answer_room_distinguishes_bad_topics_from_refused_posts() {
         FakeTelegram::message(21, FakeTelegram::dm(), 7, "answer elsewhere"),
     );
     relay_delivered(&hub, "telegram", "7", "21");
+    hub
+}
+
+#[test]
+fn telegram_answer_room_rejects_invalid_chat_ids_before_posting() {
+    let tg = FakeTelegram::start();
+    let mut hub = telegram_answer_hub(&tg, "chats = [9007199254740991]\n");
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let call = |room: &str| json!({"op":"answer", "message":"telegram:7/21", "room":room, "text":"answer"});
+    for room in ["0", "0:5", "9007199254740992", "-9007199254740992:5"] {
+        let (said, error) = lead.tool(&call(room));
+        assert!(
+            error && said.contains(room) && said.contains("nothing posted"),
+            "{said}"
+        );
+    }
+    assert!(tg.calls("sendMessage").is_empty());
+    let (said, error) = lead.tool(&call("9007199254740991"));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    let sent = tg.calls("sendMessage");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["chat_id"], 9_007_199_254_740_991_i64);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn telegram_answer_room_distinguishes_bad_topics_from_refused_posts() {
+    let tg = FakeTelegram::start();
+    let mut hub = telegram_answer_hub(&tg, "");
     let (mut lead, _) = support::LeadBridge::connect(&hub);
     let call = |room: &str, text: &str| {
         json!({

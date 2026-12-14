@@ -144,12 +144,16 @@ fn api_base(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Base> 
     }
 }
 
-/// A Telegram ID given as a number or a string holding one; zero and IDs beyond 2^53 are refused.
+pub(crate) fn valid_telegram_id(id: i64) -> bool {
+    id != 0 && id.unsigned_abs() < (1 << 53)
+}
+
+/// A Telegram ID given as a number or a string holding one.
 fn tg_value(value: &toml::Value) -> Option<i64> {
     value
         .as_integer()
         .or_else(|| value.as_str().and_then(|t| t.trim().parse().ok()))
-        .filter(|n| *n != 0 && n.unsigned_abs() < (1 << 53))
+        .filter(|&id| valid_telegram_id(id))
 }
 
 /// The Telegram ID at `key`, if present; every Telegram ID in the config is read through this.

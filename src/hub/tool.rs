@@ -395,8 +395,12 @@ fn answer_room<'a>(
         "discord" if Snowflake::parse(room).is_none() => {
             "a decimal Discord channel or thread ID without the discord: prefix"
         }
-        "telegram" if telegram::room_of(room).is_none_or(|(_, t)| t.is_some_and(|n| n <= 0)) => {
-            "a Telegram <chat> or <chat>:<topic> with a positive topic"
+        "telegram"
+            if telegram::room_of(room).is_none_or(|(chat, topic)| {
+                !crate::config::relays::valid_telegram_id(chat) || topic.is_some_and(|n| n <= 0)
+            }) =>
+        {
+            "a Telegram <chat> or <chat>:<topic> with 0 < |chat| < 2^53 and a positive topic"
         }
         "slack" if room != request || slack::room_of(room).is_none() => {
             "the original Slack channel or channel:thread timestamp; omit room to answer in place"
