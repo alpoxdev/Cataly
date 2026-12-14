@@ -297,8 +297,7 @@ fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, S
     let label = limit
         .get("label")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
+        .map_or("", str::trim)
         .to_string();
     let id = limit
         .get("id")
