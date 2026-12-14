@@ -80,8 +80,9 @@ pub(super) fn parse(
             errors.push(s.error("model", "expected provider/id"));
         }
     }
-    if let Some(cwd) = s.string(errors, "cwd").map(str::trim) {
-        if cwd.chars().any(char::is_control) {
+    if let Some(raw) = s.string(errors, "cwd") {
+        let cwd = raw.trim();
+        if raw.chars().any(char::is_control) {
             errors.push(s.error("cwd", "must not contain control characters"));
         } else if std::path::Path::new(cwd).is_absolute() {
             lanes.cwd = Some(PathBuf::from(cwd));
@@ -205,15 +206,11 @@ mod tests {
 
     #[test]
     fn model_and_cwd_are_trimmed_and_control_characters_refused() {
-        let abs = if cfg!(windows) {
-            r"C:\work"
-        } else {
-            "/tmp/work"
-        };
+        let abs = format!("{}/tmp/work", crate::config::tests::PATH_PREFIX);
         let cfg = crate::config::parse(&format!("[lanes]\nmodel = \" p/m \"\ncwd = \" {abs} \"\n"))
             .unwrap();
         assert_eq!(cfg.lanes.model.as_deref(), Some("p/m"));
-        assert_eq!(cfg.lanes.cwd.as_deref(), Some(std::path::Path::new(abs)));
+        assert_eq!(cfg.lanes.cwd.as_deref(), Some(std::path::Path::new(&abs)));
 
         let ctrl_input = format!("{abs}\\nevil");
         let ctrl_err =
