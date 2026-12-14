@@ -131,21 +131,25 @@ fn output_text(v: &Value) -> String {
 
 fn strip_fences(text: &str) -> &str {
     let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_header = rest.split_once('\n').map_or(rest, |(_, body)| body);
-        after_header
-            .trim_end()
-            .strip_suffix("```")
-            .map_or(trimmed, str::trim)
-    } else {
-        trimmed
+    let Some(body) = trimmed
+        .strip_prefix("```")
+        .and_then(|s| s.strip_suffix("```"))
+    else {
+        return trimmed;
+    };
+    match body.split_once('\n') {
+        Some((tag, json)) if tag.trim().eq_ignore_ascii_case("json") => json.trim(),
+        _ => body.trim(),
     }
 }
 
-fn clean_choice(raw: &str) -> Option<String> {
+fn clean_choice(raw: &str) -> Option<&str> {
     let cleaned =
         raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '번' | '#' | '(' | ')'));
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
+    cleaned
+        .chars()
+        .any(char::is_alphanumeric)
+        .then_some(cleaned)
 }
 
 fn parse(text: &str) -> Result<Answer, String> {
@@ -156,12 +160,11 @@ fn parse(text: &str) -> Result<Answer, String> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
     };
     Ok(Answer {
-        text: field("answer"),
-        choice: field("choice").as_deref().and_then(clean_choice),
-        summary: field("summary"),
+        text: field("answer").map(str::to_string),
+        choice: field("choice").and_then(clean_choice).map(str::to_string),
+        summary: field("summary").map(str::to_string),
     })
 }
 
@@ -263,8 +266,6 @@ mod tests {
 
     #[tokio::test]
     async fn choice_cleaning_fenced_json_and_key_trim() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         assert_eq!(
             parse(r#"{"answer":"ok","choice":".","summary":"s"}"#)
                 .unwrap()
@@ -305,26 +306,14 @@ mod tests {
         assert_eq!(fenced.text.as_deref(), Some("yes"));
         assert_eq!(fenced.choice.as_deref(), Some("1"));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let server = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0_u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(buf.get(..n).unwrap_or(&[])).into_owned());
-                let body = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"answer\":\"yes\",\"choice\":\"\",\"summary\":\"done\"}"}]}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
-
+        let body = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"answer\":\"yes\",\"choice\":\"\",\"summary\":\"done\"}"}]}]}"#;
+        let (base, seen) = http::tests::canned(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )])
+        .await;
         let reader = Reader {
-            base: Base::parse(&format!("http://{addr}")).unwrap(),
+            base,
             key: "test-answer-key\n".into(),
             model: "gpt-test".into(),
             owner: "owner".into(),
@@ -332,12 +321,12 @@ mod tests {
         };
         let ans = reader.read("q?", &[], "owner: yes").await.unwrap();
         assert_eq!(ans.text.as_deref(), Some("yes"));
-        let req = rx.recv().await.unwrap();
+        let requests = seen.lock().unwrap();
+        let req = requests.first().unwrap();
         assert!(
             req.lines()
                 .any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-answer-key")),
             "{req}"
         );
-        server.abort();
     }
 }
