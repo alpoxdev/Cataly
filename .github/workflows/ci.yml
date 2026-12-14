@@ -164,8 +164,8 @@ jobs:
             echo "OMP latest release: $latest"
           fi
           contract_matrix=$(echo "$matrix" | jq -c --arg latest "$latest" '{include: [.include[] |
-            . + {omp: "v19.1.1", omp_name: "OMP"},
-            (select($latest != "") + {omp: $latest, omp_name: "latest OMP"})]}')
+            . + {omp: "v19.1.1", omp_name: "OMP", voice: false},
+            (select($latest != "") + {omp: $latest, omp_name: "latest OMP", voice: true})]}')
           echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
   # The checks of one feature set, without and with voice, each its own job so the two run at once.
@@ -174,7 +174,8 @@ jobs:
   # scripts/ci-test.sh: every test target of `cargo test`, the same tests and the same build, each
   # binary started as cargo starts it, CATALY_TEST_JOBS (`test_jobs`, by default one per CPU) at
   # once. The macOS runners run them one at a time, as `cargo test` does: with several at once,
-  # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447).
+  # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447). Apple
+  # Silicon shares the work with the existing contract runners instead of queuing more Macs.
   build:
     name: ${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})
     if: github.event_name != 'schedule'
@@ -204,6 +205,8 @@ jobs:
           cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
       - name: Test
         if: runner.os != 'Windows'
+        env:
+          CATALY_TEST_SHARD: ${{ matrix.target == 'darwin-arm64' && 'core' || '' }}
         run: |
           read -ra args <<< "$FEATURES"
           sh scripts/ci-test.sh "${args[@]}"
@@ -348,6 +351,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
+        id: setup
         with:
           target: ${{ matrix.target }}
       - name: Restore stock OMP
@@ -395,6 +399,17 @@ jobs:
         run: >-
           cargo test --locked --test contract_session -- --nocapture --exact
           lead_sleeps_and_wakes_against_stock_omp
+      # These are ordinary integration tests, not stock OMP contracts. The minimum
+      # runner takes the default build, the latest runner takes the voice build.
+      - name: Integration tests (${{ matrix.voice && 'with voice' || 'default' }})
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.target == 'darwin-arm64' && github.event_name != 'schedule' }}
+        env:
+          CATALY_TEST_SHARD: long
+          FEATURES: ${{ matrix.voice && '--workspace --features voice' || '' }}
+        run: |
+          unset CATALY_CONTRACT_OMP_PATH
+          read -ra args <<< "$FEATURES"
+          sh scripts/ci-test.sh "${args[@]}"
 
   # The release binary as a user gets it, on Windows PRs and on all targets on pushes to main,
   # dispatches and release calls: built with a
