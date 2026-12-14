@@ -47,7 +47,12 @@ impl Tunnel {
                     .map(|h| format!("ws://{h}"))
             })
             .unwrap_or_else(|| self.base.clone());
-        format!("{base}{path}")
+        let base = base.trim_end_matches('/');
+        if path.is_empty() || path.starts_with(['/', '?']) {
+            format!("{base}{path}")
+        } else {
+            format!("{base}/{path}")
+        }
     }
 
     /// Stops `cloudflared` (TERM, then KILL after the grace) and waits for it.
@@ -63,8 +68,12 @@ impl Tunnel {
 
 /// The quick-tunnel address in `cloudflared`'s output.
 fn address(log: &str) -> Option<String> {
-    let re = regex::Regex::new(r"https://[a-z0-9-]+\.trycloudflare\.com").ok()?;
-    re.find(log).map(|m| m.as_str().to_string())
+    let re = regex::Regex::new(r"(?i)https://([a-z0-9-]+)\.trycloudflare\.com").ok()?;
+    re.captures_iter(log).find_map(|cap| {
+        let sub = cap.get(1)?.as_str();
+        (!sub.eq_ignore_ascii_case("api"))
+            .then(|| format!("https://{}.trycloudflare.com", sub.to_ascii_lowercase()))
+    })
 }
 
 /// Opens the tunnel to `127.0.0.1:<port>`; `life` bounds `cloudflared` itself.
@@ -204,12 +213,24 @@ async fn resolve(host: &str) -> Vec<IpAddr> {
 
 /// The A records of a DNS JSON answer.
 fn answers(v: &Value) -> Vec<IpAddr> {
-    v["Answer"]
-        .as_array()
+    v.get("Answer")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|a| a["type"] == 1)
-        .filter_map(|a| a["data"].as_str()?.parse().ok())
+        .filter(|a| {
+            a.get("type").and_then(Value::as_u64) == Some(1)
+                || a.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("A"))
+        })
+        .filter_map(|a| {
+            a.get("data")
+                .and_then(Value::as_str)?
+                .trim()
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .map(IpAddr::V4)
+        })
         .collect()
 }
 
@@ -250,5 +271,29 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("brew install cloudflared"), "{err}");
+    }
+
+    #[test]
+    fn tunnel_address_ws_url_and_dns_answers_are_guarded() {
+        assert_eq!(
+            address(
+                "INF https://api.trycloudflare.com\nINF | https://Brave-Owl-123.trycloudflare.com |"
+            ),
+            Some("https://brave-owl-123.trycloudflare.com".into())
+        );
+        assert_eq!(address("INF https://api.trycloudflare.com"), None);
+
+        let t = Tunnel {
+            base: "https://a.example/".into(),
+            stop: None,
+            task: None,
+        };
+        assert_eq!(t.ws_url("stream/x"), "wss://a.example/stream/x");
+
+        let v = json!({"Answer": [{"type": "A", "data": " 192.0.2.9 "}, {"type": 1, "data": "2001:db8::1"}]});
+        assert_eq!(
+            answers(&v),
+            vec![IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 9))]
+        );
     }
 }
