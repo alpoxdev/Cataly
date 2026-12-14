@@ -66,19 +66,47 @@ enum Place {
     Elsewhere,
 }
 
+fn is_windows_local_path(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'));
+    drive || url.starts_with("\\\\")
+}
+
+fn is_github_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")
+}
+
+fn github_path(url: &str) -> Option<&str> {
+    if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = match host_port.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => host_port,
+        };
+        return is_github_host(host).then_some(path);
+    }
+    if url.contains("://") {
+        return None;
+    }
+    let (lhs, path) = url.split_once(':')?;
+    let host = lhs.rsplit_once('@').map_or(lhs, |(_, h)| h);
+    (!host.contains('/') && !host.contains('\\') && is_github_host(host)).then_some(path)
+}
+
 fn place(url: &str) -> Place {
-    if url.starts_with('/') || url.starts_with("file://") {
+    if url.starts_with('/') || url.starts_with("file://") || is_windows_local_path(url) {
         return Place::Local;
     }
-    let path = url.strip_prefix("git@github.com:").or_else(|| {
-        let rest = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("ssh://"))?;
-        let (host, path) = rest.split_once('/')?;
-        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-        host.eq_ignore_ascii_case("github.com").then_some(path)
-    });
-    match path.map(|p| p.trim_end_matches('/').trim_end_matches(".git")) {
+    match github_path(url).map(|p| {
+        let trimmed = p.trim_end_matches('/');
+        trimmed.strip_suffix(".git").unwrap_or(trimmed)
+    }) {
         Some(repo) if valid_repo(repo) => Place::GitHub(repo.to_string()),
         _ => Place::Elsewhere,
     }
@@ -599,6 +627,21 @@ mod tests {
             place("https://github.com.evil.example/o/n"),
             Place::Elsewhere
         );
+        assert_eq!(
+            place("https://github.com:notaport/o/n.git"),
+            Place::Elsewhere
+        );
+        assert_eq!(place("ssh://git@ssh.github.com:443/o/n.git"), gh("o/n"));
+        assert_eq!(place("ssh://git@github.com:22/o/n.git"), gh("o/n"));
+        assert_eq!(
+            place("https://github.com:443/o/foo.git.git"),
+            gh("o/foo.git")
+        );
+        assert_eq!(place("git@ssh.github.com:o/n.git"), gh("o/n"));
+        assert_eq!(place("git@GitHub.com:o/n.git"), gh("o/n"));
+        assert_eq!(place(r"C:\backups\home"), Place::Local);
+        assert_eq!(place("D:/backups/home"), Place::Local);
+        assert_eq!(place(r"\\nas\backups\home"), Place::Local);
         assert_eq!(place("origin"), Place::Elsewhere);
         assert_eq!(
             private("o/n", Ok(&json!({ "private": true }))),
