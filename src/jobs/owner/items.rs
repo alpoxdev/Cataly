@@ -30,7 +30,8 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
     }
     let text = String::from_utf8(done.stdout)
         .map_err(|_| "the command printed non-UTF-8 text".to_string())?;
-    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() > LINES_MAX {
         return Err(format!("the command printed more than {LINES_MAX} lines"));
     }
@@ -49,10 +50,11 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
     }
     let now = t.now.to_string();
     for (id, title) in parsed {
-        if t.memory.get(&id, "seen").is_some() {
+        let already_seen = t.memory.get(&id, "seen").is_some();
+        t.memory.transition(&id, "seen", &now);
+        if already_seen {
             continue;
         }
-        t.memory.transition(&id, "seen", &now);
         if !t.first {
             let name = t.job.name.clone();
             t.emit(
@@ -63,41 +65,51 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
             );
         }
     }
-    let mut seen = t.memory.with_condition("seen");
-    if seen.len() > SEEN_MAX {
-        seen.sort_by_key(|(_, at)| at.parse::<i64>().unwrap_or(0));
-        let excess = seen.len() - SEEN_MAX;
-        for (id, _) in seen.into_iter().take(excess) {
-            t.memory.clear(&id, "seen");
-        }
-    }
+    evict_seen(&mut t.memory, SEEN_MAX);
     Ok(())
+}
+
+fn evict_seen(memory: &mut crate::jobs::memory::Memory, cap: usize) {
+    let mut seen = memory.with_condition("seen");
+    if seen.len() <= cap {
+        return;
+    }
+    seen.sort_by_key(|(_, at)| at.parse::<i64>().unwrap_or(0));
+    let excess = seen.len() - cap;
+    for (id, _) in seen.into_iter().take(excess) {
+        memory.clear(&id, "seen");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::evict_seen;
+    use crate::jobs::memory::Memory;
     use crate::jobs::owner::tests::live_tick;
     use crate::jobs::tests::{command_settings, ctx_with, fixture_shell};
+
+    fn mail_cfg(path: &std::path::Path) -> String {
+        let raw = path.to_str().unwrap();
+        let mut argv = fixture_shell(
+            r#"exec cat "$0""#,
+            &format!(
+                "[Console]::Write([IO.File]::ReadAllText('{}'))",
+                raw.replace('\'', "''")
+            ),
+        );
+        if cfg!(unix) {
+            argv.push(raw.into());
+        }
+        let command = command_settings(&argv);
+        format!("[jobs.mail]\nkind = \"items\"\n{command}")
+    }
 
     #[tokio::test]
     async fn new_items_are_reported_once_after_the_baseline() {
         let dir = crate::sys::fs::tests::scratch("items");
         let list = dir.join("item list's rows.txt");
         std::fs::write(&list, "1\tHello\n2\tOld news\n").unwrap();
-        let path = list.to_str().unwrap();
-        let mut argv = fixture_shell(
-            r#"exec cat "$0""#,
-            &format!(
-                "[Console]::Write([IO.File]::ReadAllText('{}'))",
-                path.replace('\'', "''")
-            ),
-        );
-        if cfg!(unix) {
-            argv.push(path.into());
-        }
-        let command = command_settings(&argv);
-        let cfg = format!("[jobs.mail]\nkind = \"items\"\n{command}");
-        let (ctx, _stop, _dir) = ctx_with(&cfg, "items-ctx");
+        let (ctx, _stop, _dir) = ctx_with(&mail_cfg(&list), "items-ctx");
         assert!(
             live_tick(&ctx, "mail").await.is_empty(),
             "baseline reports nothing old"
@@ -109,5 +121,51 @@ mod tests {
         assert_eq!(events[0].text, "mail: Invoice");
         std::fs::write(&list, "no tab here\n").unwrap();
         assert_eq!(live_tick(&ctx, "mail").await, ["job.failed"]);
+    }
+
+    #[tokio::test]
+    async fn utf8_bom_whitespace_lines_and_seen_refresh_work_across_ticks() {
+        let dir = crate::sys::fs::tests::scratch("items-bom");
+        let list = dir.join("rows.txt");
+        std::fs::write(&list, "\u{feff}1\tHello\n   \n2\tOld news\n").unwrap();
+        let (ctx, _stop, _dir) = ctx_with(&mail_cfg(&list), "items-bom-ctx");
+        assert_eq!(live_tick(&ctx, "mail").await, Vec::<String>::new());
+        let first_seen = ctx
+            .store
+            .read(|r| r.memory_value("mail", "1", "seen", false))
+            .await
+            .unwrap();
+        assert!(first_seen.is_some(), "BOM must not corrupt item 1 identity");
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        std::fs::write(&list, "1\tHello\n2\tOld news\n").unwrap();
+        assert_eq!(live_tick(&ctx, "mail").await, Vec::<String>::new());
+        let second_seen = ctx
+            .store
+            .read(|r| r.memory_value("mail", "1", "seen", false))
+            .await
+            .unwrap();
+        assert!(
+            second_seen > first_seen,
+            "active item timestamp must refresh across ticks ({first_seen:?} -> {second_seen:?})"
+        );
+    }
+
+    #[test]
+    fn evict_seen_keeps_refreshed_active_items() {
+        let mut memory = Memory::new(
+            "mail",
+            false,
+            vec![
+                ("old-active".into(), "seen".into(), "100".into()),
+                ("vanished".into(), "seen".into(), "200".into()),
+            ],
+        );
+        memory.transition("old-active", "seen", "300");
+        memory.transition("newest", "seen", "300");
+        evict_seen(&mut memory, 2);
+        assert_eq!(memory.get("old-active", "seen"), Some("300"));
+        assert_eq!(memory.get("newest", "seen"), Some("300"));
+        assert_eq!(memory.get("vanished", "seen"), None);
     }
 }
