@@ -1,88 +1,54 @@
-name: Hub Soak
+name: soak
 
-run-name: >-
-  ${{
-    github.event_name == 'workflow_dispatch' && format('Hub Soak ({0} iterations on {1})', inputs.iterations || '2000', github.ref_name) ||
-    'Hub Soak (weekly memory & leak check)'
-  }}
-
-# Weekly hub soak test (tests/soak.rs) on linux-x64 and on manual dispatch, never on pull
-# requests. Verifies descriptors, threads and live tasks stay level, and anonymous memory
-# slope stays within CATALY_SOAK_ANON_KIB (docs/measurements.md).
+# The hub soak (tests/soak.rs) on one linux-x64 runner once a week and on dispatch, never on a pull
+# request. Descriptors, threads and live tasks stay level (the test always checks that), and the
+# anonymous memory's slope after the warm-up stays at most CATALY_SOAK_ANON_KIB; a soak over it
+# fails the run. The figure the budget comes from is in docs/measurements.md.
 
 on:
   schedule:
     - cron: "41 4 * * 1"
   workflow_dispatch:
-    inputs:
-      iterations:
-        description: Soak iteration count (default 2000)
-        required: false
-        default: "2000"
-        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: soak-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
+  cancel-in-progress: false
 
 env:
-  GIT_CONFIG_COUNT: "1"
-  GIT_CONFIG_KEY_0: init.defaultBranch
-  GIT_CONFIG_VALUE_0: main
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
-  CARGO_NET_RETRY: "10"
-  RUSTUP_MAX_RETRIES: "10"
 
 jobs:
   soak:
-    name: Hub Soak (linux-x64)
-    if: vars.CI_DISABLED != 'true'
-    runs-on: ubuntu-24.04
+    name: hub soak (linux-x64)
+    # Not in a fork unless it sets FORK_CI to `on` (see ci.yml).
+    if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
+    runs-on: ubuntu-latest
     timeout-minutes: 75
+    permissions:
+      contents: read
     env:
-      CATALY_SOAK_ITER: ${{ inputs.iterations || '2000' }}
+      CATALY_SOAK_ITER: "2000"
+      # The allocator settings the service unit gives the hub (src/sys/service.rs); the soak passes
+      # MALLOC_* on to it.
       MALLOC_ARENA_MAX: "1"
       MALLOC_MMAP_THRESHOLD_: "131072"
       MALLOC_TRIM_THRESHOLD_: "131072"
+      # About three times the larger of two slopes measured on a developer machine with these
+      # settings (glibc, docs/measurements.md, 2026-12-10), for the noise of a shared runner.
       CATALY_SOAK_ANON_KIB: "3000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - name: Free disk space
-        shell: bash
-        run: bash scripts/ci-free-disk.sh
       - uses: ./.github/actions/setup
         timeout-minutes: 15
         with:
           target: linux-x64
-          variant: soak
           bun: "false"
-          save_cache: "false"
-      - name: Validate soak iteration input
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! "$CATALY_SOAK_ITER" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::iterations must be a positive integer, got '$CATALY_SOAK_ITER'"
-            exit 1
-          fi
       - name: Soak with the budget
         timeout-minutes: 50
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --release --test soak -- --ignored --nocapture --test-threads=1 hub_soak \
-            2>&1 | tee "$RUNNER_TEMP/soak.log"
-      - name: Upload soak log on failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: soak-failure-log
-          path: ${{ runner.temp }}/soak.log
-          retention-days: 14
+        run: cargo test --locked --release --test soak -- --ignored --nocapture --test-threads=1 hub_soak

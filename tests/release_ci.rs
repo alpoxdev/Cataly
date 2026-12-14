@@ -68,16 +68,7 @@ fn main_run(status: &str, conclusion: Option<&str>) -> Value {
 
 fn full_jobs() -> Vec<Value> {
     let passed = |name: &str| json!({"name": name, "conclusion": "success"});
-    let mut jobs = vec![
-        passed("Changed Paths & Targets"),
-        passed("Quality Guardrails"),
-        passed("Extension (Bun)"),
-        passed("Cargo Deny & Dependency Ceilings"),
-        passed("Workflow Lint"),
-        passed("PowerShell Syntax"),
-        passed("Documentation Checks"),
-        passed("CI Required"),
-    ];
+    let mut jobs = vec![passed("targets"), passed("cargo deny")];
     for target in [
         "linux-x64",
         "linux-arm64",
@@ -86,12 +77,12 @@ fn full_jobs() -> Vec<Value> {
         "windows-x64",
     ] {
         for name in [
-            "Build & Test",
-            "Build & Test with Voice",
-            "Release Build & Budgets",
-            "Contract against OMP",
-            "Contract against latest OMP",
-            "Release Smoke",
+            "build",
+            "build with voice",
+            "release build",
+            "contract against OMP",
+            "contract against latest OMP",
+            "release smoke",
         ] {
             jobs.push(passed(&format!("{name} ({target})")));
         }
@@ -125,10 +116,10 @@ fn only_completed_full_ci_on_the_exact_tagged_commit_passes() {
     gate.write(LIST, &json!({"workflow_runs": [dispatch]}));
     let partial: Vec<_> = full_jobs()
         .into_iter()
-        .filter(|job| job["name"] != "Release Smoke (darwin-arm64)")
+        .filter(|job| job["name"] != "release smoke (darwin-arm64)")
         .collect();
     gate.write(JOBS, &json!({"jobs": partial}));
-    gate.refuses("missing: Release Smoke (darwin-arm64)");
+    gate.refuses("missing: release smoke (darwin-arm64)");
 
     gate.write(
         LIST,

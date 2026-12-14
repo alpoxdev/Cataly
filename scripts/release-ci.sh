@@ -3,15 +3,11 @@
 set -euo pipefail
 
 api="repos/$GITHUB_REPOSITORY/actions"
-allow_dev="${CATALY_RELEASE_ALLOW_DEV:-0}"
-required=$(jq -nc '["Changed Paths & Targets", "Quality Guardrails", "Extension (Bun)", "Cargo Deny & Dependency Ceilings", "Workflow Lint", "PowerShell Syntax", "Documentation Checks", "CI Required"] + (["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"]
-    | map("Build & Test (\(.))", "Build & Test with Voice (\(.))", "Release Build & Budgets (\(.))", "Contract against OMP (\(.))", "Contract against latest OMP (\(.))", "Release Smoke (\(.))"))')
+required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"]
+    | map("build (\(.))", "build with voice (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))", "release smoke (\(.))"))')
 runs=$(gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" |
-    jq -r --arg sha "$GITHUB_SHA" --arg allow_dev "$allow_dev" '.workflow_runs[]
-        | select(.head_sha == $sha and (
-            (.event == "push" and (.head_branch == "main" or ($allow_dev == "1" and .head_branch == "dev")))
-            or .event == "workflow_dispatch"
-          ))
+    jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[]
+        | select(.head_sha == $sha and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))
         | [.id, .html_url, .status, .conclusion] | @tsv')
 
 active=""

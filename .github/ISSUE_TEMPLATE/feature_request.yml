@@ -3,7 +3,6 @@ description: Propose a new capability, platform improvement, or workflow enhance
 title: "[Feature]: "
 labels:
   - enhancement
-  - triage
 body:
   - type: markdown
     attributes:

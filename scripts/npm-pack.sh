@@ -82,9 +82,8 @@ stamp "$repo/npm/cataly/package.json" "$dir/package.json" \
 	'.optionalDependencies = ($targets | map({key: ("cataly-" + .), value: $v}) | from_entries)'
 cp "$repo/npm/cataly/bin/cataly.js" "$dir/bin/"
 chmod 755 "$dir/bin/cataly.js"
-repo_slug="${CATALY_REPO_SLUG:-vntrevx/Cataly}"
-raw="https://raw.githubusercontent.com/$repo_slug/main"
-blob="https://github.com/$repo_slug/blob/main"
+raw=https://raw.githubusercontent.com/vntrevx/Cataly/main
+blob=https://github.com/vntrevx/Cataly/blob/main
 # Only prefix repository-relative paths; keep an optional fragment after the path.
 sed -E -e "s@(src|srcset)=\"([^\"#:/][^\"#:]*(#[^\"]*)?)\"@\\1=\"$raw/\\2\"@g" \
 	-e "s@href=\"([^\"#:/][^\"#:]*(#[^\"]*)?)\"@href=\"$blob/\\1\"@g" \

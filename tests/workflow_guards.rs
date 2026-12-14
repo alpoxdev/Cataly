@@ -168,46 +168,35 @@ fn every_workflow_declares_permissions_and_every_job_has_timeout() {
 }
 
 #[test]
-fn workflows_stay_portable_and_use_hosted_runners() {
-    let repo_lock_re = Regex::new(r"github\.repository\s*[!=]=").unwrap();
-    let runs_on_re = Regex::new(r"^\s*runs-on:\s*(.+)$").unwrap();
-
-    let mut files = workflow_files();
-    files.extend(action_files());
-
-    let mut failures = Vec::new();
-    for path in files {
+fn workflows_keep_forks_opt_in_and_untrusted_prs_on_hosted_runners() {
+    for path in workflow_files() {
         let text = fs::read_to_string(&path).unwrap();
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
-                continue;
+        for (id, body) in parse_jobs(&text) {
+            if !body.iter().any(|line| line.starts_with("    needs:")) {
+                let guard = if path.ends_with("ci-watch.yml") {
+                    "github.repository == 'vntrevx/Cataly' &&"
+                } else {
+                    "github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'"
+                };
+                assert!(
+                    body.iter().any(|line| line.contains(guard)),
+                    "{}: missing fork guard on {id}",
+                    rel(&path)
+                );
             }
-            if repo_lock_re.is_match(line) {
-                failures.push(format!(
-                    "{}:{}: hardcodes repository identity (`{trimmed}`)",
-                    rel(&path),
-                    idx + 1
-                ));
-            }
-            if let Some(caps) = runs_on_re.captures(line) {
-                let runner = caps.get(1).unwrap().as_str();
-                if runner.contains("self-hosted") {
-                    failures.push(format!(
-                        "{}:{}: requires self-hosted runner (`{trimmed}`)",
-                        rel(&path),
-                        idx + 1
-                    ));
+            if body.iter().any(|line| line.contains("self-hosted")) {
+                assert!(
+                    body.iter()
+                        .any(|line| line.contains("vars.CUE_RUNNER == 'on'"))
+                );
+                if text.contains("  pull_request:") {
+                    assert!(body.iter().any(|line| line.contains(
+                        "github.event.pull_request.head.repo.full_name == github.repository"
+                    )));
                 }
             }
         }
     }
-
-    assert!(
-        failures.is_empty(),
-        "workflow portability violations:\n{}",
-        failures.join("\n")
-    );
 }
 
 #[test]
@@ -252,79 +241,37 @@ fn every_workflow_cargo_command_uses_locked() {
 }
 
 #[test]
-fn ci_workflow_gates_dev_and_main_without_cancelling_pushes_and_rolls_up_all_jobs() {
+fn ci_preserves_protected_check_names_and_release_gates() {
     let path = Path::new(ROOT).join(".github/workflows/ci.yml");
     let text = fs::read_to_string(&path).unwrap();
-
-    assert!(
-        text.contains("branches: [dev, main]"),
-        "ci.yml must target both `dev` and `main`"
-    );
-    assert!(
-        text.matches("branches: [dev, main]").count() >= 2,
-        "ci.yml must target `[dev, main]` for both `push` and `pull_request`"
-    );
-    assert!(
-        text.contains("refs/heads/main") && text.contains("refs/heads/dev"),
-        "ci.yml concurrency policy must avoid cancelling push runs on `main` and `dev`"
-    );
-    assert!(
-        !text.contains("cancel-in-progress: true"),
-        "ci.yml must not unconditionally cancel in-progress runs"
-    );
-
+    assert!(text.contains("branches: [main]"));
+    assert!(text.contains("  pull_request:"));
     let jobs = parse_jobs(&text);
-    let rollup_body = jobs
-        .get("ci-required")
-        .expect("ci.yml must define a `ci-required` rollup gate job");
-
-    let mut listed_needs = BTreeSet::new();
-    let mut in_needs = false;
-    for line in rollup_body {
-        if let Some(rest) = line.strip_prefix("    needs:") {
-            let rest = rest.trim();
-            if rest.is_empty() {
-                in_needs = true;
-            } else {
-                for item in rest.trim_matches(['[', ']']).split(',') {
-                    let name = item.trim();
-                    if !name.is_empty() {
-                        listed_needs.insert(name.to_owned());
-                    }
-                }
-            }
-            continue;
-        }
-        if in_needs {
-            if let Some(item) = line.strip_prefix("      - ") {
-                listed_needs.insert(item.trim().to_owned());
-            } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
-                in_needs = false;
-            }
-        }
+    for (id, name) in [
+        ("targets", "targets"),
+        ("deny", "cargo deny"),
+        (
+            "build",
+            "${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})",
+        ),
+        (
+            "contract",
+            "contract against ${{ matrix.omp_name }} (${{ matrix.target }})",
+        ),
+        ("release", "release build (${{ matrix.target }})"),
+        ("smoke", "release smoke (${{ matrix.target }})"),
+    ] {
+        let actual = jobs[id]
+            .iter()
+            .find_map(|line| line.strip_prefix("    name: "));
+        assert_eq!(actual, Some(name), "changed the status context for {id}");
     }
-
-    let expected_needs: BTreeSet<String> = jobs
-        .keys()
-        .filter(|job| job.as_str() != "ci-required")
-        .cloned()
-        .collect();
-
-    assert_eq!(
-        listed_needs, expected_needs,
-        "`ci-required.needs` must list every other job in ci.yml so no check escapes branch protection"
-    );
+    let policy =
+        fs::read_to_string(Path::new(ROOT).join(".github/workflows/provenance.yml")).unwrap();
     assert!(
-        text.contains("python3 -m unittest -v scripts/test_ci_classify_changes.py"),
-        "ci.yml targets job must run classifier unit tests"
-    );
-    assert!(
-        text.contains("python3 scripts/ci-classify-changes.py"),
-        "ci.yml targets job must invoke scripts/ci-classify-changes.py"
-    );
-    assert!(
-        text.contains("python3 scripts/ci-classify-changes.py --verify-needs"),
-        "ci.yml ci-required job must verify needs via scripts/ci-classify-changes.py --verify-needs"
+        parse_jobs(&policy)["provenance"]
+            .iter()
+            .any(|line| line == "    name: provenance")
     );
 }
 
@@ -342,17 +289,10 @@ fn workflows_and_jobs_have_clear_display_names_and_valid_workflow_run_links() {
             .lines()
             .find_map(|line| line.strip_prefix("name:").map(str::trim));
         match name {
-            Some(val) if val.starts_with(|c: char| c.is_ascii_uppercase()) => {
+            Some(val) if !val.is_empty() => {
                 workflow_names.insert(val.trim_matches(['"', '\'']).to_owned());
             }
-            Some(val) => failures.push(format!(
-                "{file}: top-level `name:` must be capitalized Title Case, got `{val}`"
-            )),
-            None => failures.push(format!("{file}: missing top-level `name:`")),
-        }
-
-        if !text.lines().any(|line| line.starts_with("run-name:")) {
-            failures.push(format!("{file}: missing top-level `run-name:`"));
+            _ => failures.push(format!("{file}: missing top-level `name:`")),
         }
 
         let mut in_workflow_run = false;
@@ -384,14 +324,10 @@ fn workflows_and_jobs_have_clear_display_names_and_valid_workflow_run_links() {
             let job_name = body
                 .iter()
                 .find_map(|l| l.strip_prefix("    name:").map(str::trim));
-            match job_name {
-                Some(val)
-                    if val.starts_with(|c: char| c.is_ascii_uppercase())
-                        || val.starts_with("${{") => {}
-                Some(val) => failures.push(format!(
-                    "{file}: job `{job_id}` name must start with an uppercase title or expression, got `{val}`"
-                )),
-                None => failures.push(format!("{file}: job `{job_id}` is missing explicit `name:`")),
+            if job_name.is_none_or(str::is_empty) {
+                failures.push(format!(
+                    "{file}: job `{job_id}` is missing explicit `name:`"
+                ));
             }
         }
     }

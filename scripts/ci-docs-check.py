@@ -14,8 +14,6 @@ UTF8_GLOBS = (
     "README.md",
     "README.ko.md",
     "CONTRIBUTING.md",
-    "SECURITY.md",
-    "CODE_OF_CONDUCT.md",
     "CHANGELOG.md",
     "DESIGN.md",
     "docs/**/*.md",
@@ -30,8 +28,6 @@ LINK_CHECK_FILES = (
     "README.md",
     "README.ko.md",
     "CONTRIBUTING.md",
-    "SECURITY.md",
-    "CODE_OF_CONDUCT.md",
     "CHANGELOG.md",
     "docs/**/*.md",
     ".github/**/*.md",
@@ -152,7 +148,7 @@ def check_changelog(errors: list[str]) -> None:
         errors.append("CHANGELOG.md: must start with '# Changelog'")
     if "\n## Unreleased\n" not in changelog:
         errors.append("CHANGELOG.md: missing '## Unreleased' heading")
-    if not re.search(rf"^## {re.escape(version)}\b", changelog, re.MULTILINE):
+    if not re.search(rf"^## {re.escape(version)}(?:\s|$)", changelog, re.MULTILINE):
         errors.append(f"CHANGELOG.md: missing release heading for Cargo.toml version {version}")
 
     release_note = ROOT / "release-notes" / f"v{version}.md"

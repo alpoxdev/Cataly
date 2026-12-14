@@ -466,24 +466,13 @@ impl Attached {
     }
 
     /// Closes stdin (the child's signal to finish), waits up to `wait`, then terminates it.
-    /// Unix uses TERM then KILL after `grace`; Windows waits for the leader process itself, then
-    /// terminates any helpers left in its owned job and waits up to `grace`.
+    /// Unix uses TERM then KILL after `grace`; Windows kills the owned job and waits up to `grace`.
     /// The caller keeps reading stdout meanwhile, so a full pipe cannot block the exit.
     pub(crate) async fn close(mut self, wait: Duration, grace: Duration) -> (Exit, Step) {
         drop(self.stdin.take());
         drop(self.stdout.take());
-        #[cfg(unix)]
         let (status, step) = match timeout(wait, self.child.wait()).await {
             Ok(Ok(status)) => (Some(status), Step::Input),
-            _ => terminate(&mut self.child, grace).await,
-        };
-        #[cfg(windows)]
-        let (status, step) = match timeout(wait, self.child.inner_mut().wait()).await {
-            Ok(Ok(status)) => {
-                let _ = self.child.start_kill();
-                let _ = timeout(grace, self.child.wait()).await;
-                (Some(status), Step::Input)
-            }
             _ => terminate(&mut self.child, grace).await,
         };
         let mut held = false;

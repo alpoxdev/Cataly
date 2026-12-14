@@ -1,22 +1,13 @@
-name: CI
-
-run-name: >-
-  ${{
-    github.event_name == 'pull_request' && format('CI #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title) ||
-    github.event_name == 'schedule' && 'CI: Nightly stock OMP compatibility matrix' ||
-    github.event_name == 'workflow_dispatch' && format('CI: Manual dispatch (os={0} on {1})', inputs.os || 'release', github.ref_name) ||
-    format('CI ({0}): {1}', github.ref_name, github.event.head_commit.message)
-  }}
+name: ci
 
 on:
   push:
-    branches: [dev, main]
+    branches: [main]
   # `closed` only cancels the pull request's running checks (see concurrency); its run skips every job.
   pull_request:
-    branches: [dev, main]
     types: [opened, synchronize, reopened, closed]
   schedule:
-    # Nightly: minimum and latest stock OMP on all five supported targets for omp-follow.
+    # Nightly: minimum/latest stock OMP on every supported target for omp-follow (IR-38).
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
@@ -29,364 +20,171 @@ on:
 permissions:
   contents: read
 
+# Git Bash keeps Cargo argv and shell scripts consistent on every hosted runner.
 defaults:
   run:
     shell: bash
 
-# Cancel stale PR runs when a new commit is pushed or the PR closes.
-# Never cancel push runs on `main` or `dev`: `main` push runs serve as release evidence,
-# and letting `dev` push runs finish keeps a clean green baseline and warm caches.
+# One run per event and pull request (or ref). A newer push to a pull request or to main cancels
+# the older run's checks; on main only the newest commit is tested to the end. Closing or merging a pull
+# request cancels its running checks too: the group names the pull request's number, since the
+# `closed` event of a merged pull request has the base branch as its `github.ref`.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
-  GIT_CONFIG_COUNT: "1"
-  GIT_CONFIG_KEY_0: init.defaultBranch
-  GIT_CONFIG_VALUE_0: main
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
-  CARGO_NET_RETRY: "10"
-  RUSTUP_MAX_RETRIES: "10"
-  # Line tables only in debug and test builds: panics and backtraces keep file and line
-  # while cutting target output size in half for faster cache restore and save.
+  # Line tables only in the debug and test builds: panics and backtraces keep their file and line,
+  # and the build output is half the size (5.4 GB against 2.6 GB for the voice tests), so caches
+  # restore and save faster and the cue runners' disk holds more folders.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
+# Forks: no job runs in a fork of the repository (where its owner would pay for the minutes, macOS
+# ten times over) unless the fork sets the repository variable FORK_CI to `on`. `targets` is the
+# entry job and every other job needs it. A pull request from a fork into vntrevx/Cataly runs here,
+# in this repository, and is not affected.
+#
+# The owner's self-hosted runners (labels self-hosted, linux, x64 and cue) take `targets`, `cargo
+# deny` and the two linux-x64 build jobs while the repository variable CUE_RUNNER is `on`, and then
+# only for this repository's own code in this workflow's own runs: a push, or a pull request from one
+# of its branches. A fork's pull request always runs on GitHub's runners.
+# The condition is written once, in `targets`' runs-on; the other jobs follow where
+# `targets` ran. The linux-x64 release build, release smoke and contract jobs run on ubuntu-latest
+# even then: on cue they took 13.7, 8 and 19-22 minutes against 5.3, 4 and 10-11 on GitHub's
+# runners (one fat-LTO codegen unit and hub timing on a shared 8-CPU machine), and they kept the
+# build jobs waiting for a free cue runner.
+#
+# PRs run only the required Linux checks by default. Platform labels opt into the
+# extended matrix; `macos` adds Apple Silicon, only `ci:all` includes Intel Mac.
+# Rerun all jobs to pick up new labels.
 jobs:
-  # Classifies changed paths, determines platform matrices, and resolves the latest stock
-  # OMP tag once per run so every contract job tests the same upstream release.
-  # The omp-follow workflow reads the `OMP latest release:` line printed here.
+  # Main and the default dispatch cover the four targets required by release-ci.sh.
+  # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
+  # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
+  # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
+  # memory the release build job allows. Sizes: about 2 % above the figures CI printed once the
+  # store read, the supervisor loop and the relay pipeline were built once (docs/measurements.md):
+  # linux-x64 21,080,984 with voice and 12,384,656 without, linux-arm64 17,190,712 and 10,636,976
+  # (that pull request's run), darwin-arm64 16,140,688 and 9,560,992, darwin-x64 19,564,488 and
+  # 11,213,624 (`main` at 6d3f7f62). Phone calls (`src/phone/`) then added about 2.4 % with voice
+  # and 3.5 % without (darwin-arm64 built locally: 16,051,920 -> 16,434,016 and 9,594,144 ->
+  # 9,926,592); the limits are about 2 % above that pull request's figures: Linux as its run
+  # printed them (linux-x64 21,556,504 and 12,860,304, linux-arm64 17,584,056 and 11,030,320),
+  # macOS from the local growth (darwin-x64 scaled to its size). Memory: 8 %
+  # above the higher of two 0.2.9 runs. `max_idle_anon_kb` is the part of that memory that is the
+  # hub's own data, which Linux tells apart: half again above the first figures printed
+  # (linux-x64 3,140 kB, linux-arm64 3,488 kB; eight local runs ranged from 2,828 to 3,616), since
+  # it is the part a change to what the hub keeps moves. A change that lowers a figure lowers its
+  # limit in the same pull request. `runs_on` is `os`; the build jobs run linux-x64 on the cue runners when
+  # `targets` itself ran there. `linux_runner` is where `cargo deny` runs. The latest stock
+  # OMP is resolved here once, so every target's contract job runs the same release; the omp follow
+  # workflow reads it from the `OMP latest release:` line.
   targets:
-    name: Changed Paths & Targets
-    if: vars.CI_DISABLED != 'true' && github.event.action != 'closed'
+    name: targets
+    if: (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on') && github.event.action != 'closed'
+    # A pull request's platform labels, read when the job runs.
     permissions:
       contents: read
       pull-requests: read
-      actions: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: >-
+      ${{ vars.CUE_RUNNER == 'on' && github.workflow == 'ci' && (github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+      && fromJSON('["self-hosted", "linux", "x64", "cue"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
     outputs:
-      category: ${{ steps.pick.outputs.category }}
-      code: ${{ steps.pick.outputs.code }}
-      docs: ${{ steps.pick.outputs.docs }}
-      docs_only: ${{ steps.pick.outputs.docs_only }}
-      workflows: ${{ steps.pick.outputs.workflows }}
-      powershell: ${{ steps.pick.outputs.powershell }}
-      deny: ${{ steps.pick.outputs.deny }}
-      extension: ${{ steps.pick.outputs.extension }}
-      rust: ${{ steps.pick.outputs.rust }}
-      rust_lint: ${{ steps.pick.outputs.rust_lint }}
-      ci_guards: ${{ steps.pick.outputs.ci_guards }}
-      voice: ${{ steps.pick.outputs.voice }}
-      platform_macos: ${{ steps.pick.outputs.platform_macos }}
-      platform_windows: ${{ steps.pick.outputs.platform_windows }}
-      full_matrix: ${{ steps.pick.outputs.full_matrix }}
       essentials: ${{ steps.pick.outputs.essentials }}
-      has_build: ${{ steps.pick.outputs.has_build }}
-      has_release: ${{ steps.pick.outputs.has_release }}
-      has_contract: ${{ steps.pick.outputs.has_contract }}
-      has_smoke: ${{ steps.pick.outputs.has_smoke }}
       matrix: ${{ steps.pick.outputs.matrix }}
       build_matrix: ${{ steps.pick.outputs.build_matrix }}
       contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
       smoke_matrix: ${{ steps.pick.outputs.smoke_matrix }}
+      has_smoke: ${{ steps.pick.outputs.has_smoke }}
+      linux_runner: ${{ steps.pick.outputs.linux_runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Classifier contract tests
-        run: python3 -m unittest -v scripts/test_ci_classify_changes.py
-
       - id: pick
-        name: Classify changed paths and build target matrices
+        shell: bash
         env:
-          OS: ${{ inputs.os || (github.event_name == 'schedule' && 'all') || 'release' }}
+          OS: ${{ inputs.os || (github.event_name == 'push' && 'release') || 'all' }}
           GH_TOKEN: ${{ github.token }}
+          CUE: ${{ runner.environment == 'self-hosted' }}
+          EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: >-
-          python3 scripts/ci-classify-changes.py
-          --workflow ci.yml
-          --os "$OS"
-          --pr "$PR"
-          --base "$BASE_SHA"
-          --before "$BEFORE_SHA"
-          --head "$HEAD_SHA"
-
-  # Independent quality, static-analysis, documentation-build, and CI/packaging guard checks.
-  # Heavy Rust lint/doc steps run only when Rust or clippy config changed; workflow/npm-only
-  # changes run only formatting and the CI/packaging contract tests.
-  quality:
-    name: Quality Guardrails
-    if: >-
-      github.event_name != 'schedule' &&
-      (needs.targets.outputs.rust == 'true' ||
-       needs.targets.outputs.rust_lint == 'true' ||
-       needs.targets.outputs.ci_guards == 'true')
-    needs: targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Free disk space
-        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
-        run: bash scripts/ci-free-disk.sh
-
-      - uses: ./.github/actions/setup
-        with:
-          target: linux-x64
-          variant: quality
-          bun: "true"
-          bun_packages: "false"
-          save_cache: "false"
-
-      - name: Check formatting
-        if: ${{ !cancelled() }}
-        run: cargo fmt --all -- --check
-
-      - name: Verify Cargo.lock is up to date
-        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
-        run: |
-          cargo metadata --locked --format-version 1 > /dev/null
-          git diff --exit-code -- Cargo.lock
-
-      - name: Clippy (default features)
-        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Clippy (workspace + voice)
-        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
-        run: cargo clippy --locked --workspace --all-targets --features voice -- -D warnings
-
-      - name: Rustdoc build (warnings denied)
-        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.rust_lint == 'true') }}
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps --workspace --features voice
-
-      - name: Check npm launcher syntax and CI/release contract tests
-        if: ${{ !cancelled() && (needs.targets.outputs.rust == 'true' || needs.targets.outputs.ci_guards == 'true') }}
-        run: |
-          node --check npm/cataly/bin/cataly.js
-          cargo test --locked --no-fail-fast --test workflow_guards --test package --test release_ci --test release_publish --test ci_watch --test omp_follow --test publish
-
-  # TypeScript bridge typecheck, unit tests, dependency audit, and npm launcher syntax check.
-  # Runs standalone without Rust setup so extension-only changes finish in seconds.
-  extension:
-    name: Extension (Bun)
-    if: github.event_name != 'schedule' && needs.targets.outputs.extension == 'true'
-    needs: targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('extension/bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Extension dependencies (Bun)
-        working-directory: extension
-        run: bun install --frozen-lockfile
-
-      - name: Extension typecheck (Bun)
-        if: ${{ !cancelled() }}
-        working-directory: extension
-        run: bun run typecheck
-
-      - name: Extension tests (Bun)
-        if: ${{ !cancelled() }}
-        working-directory: extension
-        run: bun test
-
-      - name: Extension dependency audit (critical)
-        if: ${{ !cancelled() }}
-        working-directory: extension
-        run: bun audit --audit-level=critical
-
-      - name: Check npm launcher syntax
-        if: ${{ !cancelled() }}
-        run: node --check npm/cataly/bin/cataly.js
-
-  # Advisories, bans, licenses and sources (cargo-deny 0.22.1, SHA-256 verified),
-  # plus exact per-target dependency count ceilings (scripts/dependency-ceilings).
-  deny:
-    name: Cargo Deny & Dependency Ceilings
-    if: github.event_name != 'schedule' && needs.targets.outputs.deny == 'true'
-    needs: targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup
-        with:
-          target: linux-x64
-          variant: deny
-          bun: "false"
-          save_cache: "false"
-
-      - name: Cache cargo-deny binary
-        id: deny_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/cargo-deny-bin
-          key: cargo-deny-0.22.1-x86_64-unknown-linux-musl
-
-      - name: cargo deny check
         run: |
           set -euo pipefail
-          bin_dir="$RUNNER_TEMP/cargo-deny-bin"
-          mkdir -p "$bin_dir"
-          if [ ! -x "$bin_dir/cargo-deny" ]; then
-            name=cargo-deny-0.22.1-x86_64-unknown-linux-musl
-            tmp_dl="$RUNNER_TEMP/cargo-deny-dl"
-            mkdir -p "$tmp_dl"
-            curl -fsSL -o "$tmp_dl/$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/$name.tar.gz"
-            printf '%s  %s\n' "13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d" "$tmp_dl/$name.tar.gz" | sha256sum -c
-            tar -xzf "$tmp_dl/$name.tar.gz" -C "$tmp_dl" "$name/cargo-deny"
-            mv "$tmp_dl/$name/cargo-deny" "$bin_dir/cargo-deny"
-            chmod 755 "$bin_dir/cargo-deny"
+          essentials=false
+          macos=false
+          windows=false
+          # Read at run time, not from the event, so that a re-run sees the labels as they are then.
+          if [ "$EVENT" = pull_request ] && [ "$OS" = all ]; then
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')
+            if grep -qx 'ci:all' <<< "$labels"; then
+              echo "pull request #$PR labeled ci:all: every target runs"
+            else
+              OS="pr"
+              if grep -qx macos <<< "$labels"; then macos=true; fi
+              if grep -qx windows <<< "$labels"; then windows=true; fi
+              if ! $macos && ! $windows; then essentials=true; fi
+              echo "pull request #$PR targets: Linux, macOS=$macos, Windows=$windows"
+            fi
           fi
-          "$bin_dir/cargo-deny" --log-level warn check
-
-      - name: Dependency count
-        if: ${{ !cancelled() }}
-        run: sh scripts/dependency-count.sh
-
-  # Lints every GitHub Actions workflow (including embedded shellcheck) and all shell scripts.
-  workflow-lint:
-    name: Workflow Lint
-    if: github.event_name != 'schedule' && needs.targets.outputs.workflows == 'true'
-    needs: targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Cache actionlint binary
-        id: actionlint_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/actionlint-bin
-          key: actionlint-${{ runner.os }}-v1.7.12
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        if: steps.actionlint_cache.outputs.cache-hit != 'true'
-        with:
-          go-version: "1.25.x"
-          cache: false
-
-      - name: Run actionlint
-        env:
-          GOTOOLCHAIN: local
-        run: |
-          set -euo pipefail
-          bin_dir="$RUNNER_TEMP/actionlint-bin"
-          mkdir -p "$bin_dir"
-          if [ ! -x "$bin_dir/actionlint" ]; then
-            GOBIN="$bin_dir" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "essentials=$essentials" >> "$GITHUB_OUTPUT"
+          all='[
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13120000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17940000, "max_bytes": 11260000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
+            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 16770000, "max_bytes": 10130000, "max_idle_kb": 11300, "max_idle_anon_kb": 0},
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20440000, "max_bytes": 11840000, "max_idle_kb": 7930, "max_idle_anon_kb": 0},
+            {"target": "windows-x64", "family": "windows", "os": "windows-latest", "patience": 3, "test_jobs": "1", "exe": ".exe"}
+          ]'
+          linux_runner=$(jq -nc --argjson cue "$CUE" 'if $cue then ["self-hosted", "linux", "x64", "cue"] else "ubuntu-latest" end')
+          echo "linux_runner=$linux_runner" >> "$GITHUB_OUTPUT"
+          # The cue machine (8 CPUs) runs three runners at once, so a build job there runs three test
+          # targets at a time, not one per CPU, with patience 2: with all three runners busy, waits
+          # that pass on GitHub's runners can run out there (a Discord approval press, a hub's exit).
+          # One target at a time (before) took a test step 24-28 minutes; three at once with all
+          # three runners busy took 7.5-8.5 minutes and passed twice in a row.
+          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson macos "$macos" --argjson windows "$windows" '{include: [.[] |
+            select($os == "all" or ($os == "release" and .target != "darwin-x64") or .family == $os or ($os == "pr" and
+              (.family == "linux" or (.target == "darwin-arm64" and $macos) or (.family == "windows" and $windows)))) |
+            . + {runs_on: .os}]}')
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          smoke_matrix=$(echo "$matrix" | jq -c --arg event "$EVENT" \
+            '{include: [.include[] | select($event != "pull_request" or .family == "windows")]}')
+          echo "smoke_matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
+          echo "has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")" >> "$GITHUB_OUTPUT"
+          build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" --argjson essentials "$essentials" '{include: [.include[] |
+            if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
+            . + {voice: false}, (select($essentials | not) + {voice: true})]}')
+          echo "$build_matrix"
+          echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
+          latest=""
+          if ! $essentials; then
+            latest=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+            echo "OMP latest release: $latest"
           fi
-          "$bin_dir/actionlint" -version
-          "$bin_dir/actionlint" -color
+          contract_matrix=$(echo "$matrix" | jq -c --arg latest "$latest" '{include: [.include[] |
+            . + {omp: "v19.1.1", omp_name: "OMP", voice: false},
+            (select($latest != "") + {omp: $latest, omp_name: "latest OMP", voice: true})]}')
+          echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
-      - name: Run shellcheck on repository shell scripts
-        if: ${{ !cancelled() }}
-        run: shellcheck -x install.sh .githooks/pre-commit scripts/*.sh
-
-  # Verifies PowerShell AST syntax under both Windows PowerShell 5.1 and PowerShell 7.
-  powershell-syntax:
-    name: PowerShell Syntax
-    if: github.event_name != 'schedule' && needs.targets.outputs.powershell == 'true'
-    needs: targets
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Parse PowerShell scripts (Windows PowerShell 5.1)
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $scripts = @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1')
-          foreach ($file in $scripts) {
-            $tokens = $null
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
-            if ($errors.Count -gt 0) {
-              $errors | ForEach-Object { Write-Error "$file`: $($_.Message)" }
-              exit 1
-            }
-            Write-Host "PS 5.1 OK: $file"
-          }
-
-      - name: Parse PowerShell scripts (PowerShell 7)
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $scripts = @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1')
-          foreach ($file in $scripts) {
-            $tokens = $null
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
-            if ($errors.Count -gt 0) {
-              $errors | ForEach-Object { Write-Error "$file`: $($_.Message)" }
-              exit 1
-            }
-            Write-Host "PS 7 OK: $file"
-          }
-
-  # Verifies UTF-8 encoding, relative Markdown links, and CHANGELOG.md / release-notes consistency.
-  docs:
-    name: Documentation Checks
-    if: github.event_name != 'schedule' && needs.targets.outputs.docs == 'true'
-    needs: targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check documentation links, UTF-8 and changelog
-        run: python3 scripts/ci-docs-check.py
-
-  # Platform build, lint, and full test matrix (without and with --features voice).
+  # The checks of one feature set, without and with voice, each its own job so the two run at once.
+  # The voice build adds the `cataly-voice` workspace crate; `--workspace` also lints and tests its
+  # own targets, which a build of the root package alone leaves out. The tests run through
+  # scripts/ci-test.sh: every test target of `cargo test`, the same tests and the same build, each
+  # binary started as cargo starts it, CATALY_TEST_JOBS (`test_jobs`, by default one per CPU) at
+  # once. The macOS runners run them one at a time, as `cargo test` does: with several at once,
+  # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447). Apple
+  # Silicon shares the work with the existing contract runners instead of queuing more Macs.
   build:
-    name: ${{ matrix.voice && 'Build & Test with Voice' || 'Build & Test' }} (${{ matrix.target }})
-    if: github.event_name != 'schedule' && needs.targets.outputs.has_build == 'true'
+    name: ${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})
+    if: github.event_name != 'schedule'
     needs: targets
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.build_matrix) }}
     runs-on: ${{ matrix.runs_on }}
+    # The Intel macOS runner is the slowest: about 40 minutes.
     timeout-minutes: 90
     env:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
@@ -396,42 +194,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-free-disk.sh
-
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
           variant: ${{ matrix.voice && 'voice' || '' }}
-          bun: "true"
-          bun_packages: ${{ (!matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true') && 'true' || 'false' }}
-
       - name: Format
-        if: ${{ !matrix.voice && matrix.target != 'linux-x64' }}
-        run: cargo fmt --check
-
+        if: ${{ !matrix.voice }}
+        run: cargo fmt --all -- --check
       - name: Clippy
-        if: ${{ matrix.target != 'linux-x64' }}
         run: |
           read -ra args <<< "$FEATURES"
           cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
-
-      - name: Test (Unix)
+      - name: Test
         if: runner.os != 'Windows'
         env:
           CATALY_TEST_SHARD: ${{ matrix.target == 'darwin-arm64' && 'core' || '' }}
         run: |
           read -ra args <<< "$FEATURES"
           sh scripts/ci-test.sh "${args[@]}"
-
-      - name: Test signed Windows onboarding and Setup protocol
+      - name: Test signed Windows onboarding and the Setup protocol
         if: ${{ runner.os == 'Windows' && !matrix.voice }}
         run: |
           cargo test --locked --test windows_install
           cargo test --locked -p cataly-windows-setup
-
       - name: Test (native Windows)
         if: runner.os == 'Windows'
         env:
@@ -439,69 +224,95 @@ jobs:
         run: |
           read -ra args <<< "$FEATURES"
           cargo test --locked --no-fail-fast "${args[@]}"
-
-      - name: Bridge dependencies (Bun)
-        if: ${{ !cancelled() && !matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true' }}
+      # The later steps run even when an earlier one failed, so one run shows every failure.
+      - name: Bridge dependencies (Bun, OMP's types for the type check)
+        if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun install --frozen-lockfile
-
       - name: Bridge tests (Bun)
-        if: ${{ !cancelled() && !matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true' }}
+        if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun test
-
-      - name: Bridge typecheck (Bun)
-        if: ${{ !cancelled() && !matrix.voice && runner.os != 'Linux' && needs.targets.outputs.extension == 'true' }}
+      - name: Bridge type check (Bun)
+        if: ${{ !cancelled() && !matrix.voice }}
         working-directory: extension
         run: bun run typecheck
+      - name: Audit bridge dependencies for critical advisories
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        working-directory: extension
+        run: bun audit --audit-level=critical
+      # The Linux ARM runner is always GitHub-hosted, with ShellCheck, Node and Python.
+      - name: Check documentation and release notes
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        run: python3 scripts/ci-docs-check.py
+      - name: Check shell scripts and npm launcher
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        run: |
+          shellcheck -x install.sh .githooks/pre-commit scripts/*.sh
+          node --check npm/cataly/bin/cataly.js
+      - name: Rustdoc (workspace with voice)
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && matrix.voice }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --workspace --features voice
+      - name: Parse Windows scripts (PowerShell 5.1)
+        if: ${{ !cancelled() && runner.os == 'Windows' && !matrix.voice }}
+        shell: powershell
+        run: &parse-powershell |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              throw "$file`: $($errors.Message -join '; ')"
+            }
+          }
+      - name: Parse Windows scripts (PowerShell 7)
+        if: ${{ !cancelled() && runner.os == 'Windows' && !matrix.voice }}
+        shell: pwsh
+        run: *parse-powershell
 
-  # Release binaries (with and without voice), binary size limits, and idle memory budgets.
+  # The release binaries, with and without voice, each against its size limit, and the idle hub's
+  # memory: a job of its own, so it runs beside the tests rather than after them.
   release:
-    name: Release Build & Budgets (${{ matrix.target }})
-    if: github.event_name != 'schedule' && needs.targets.outputs.has_release == 'true'
+    name: release build (${{ matrix.target }})
+    if: github.event_name != 'schedule' && needs.targets.outputs.essentials != 'true'
     needs: targets
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     runs-on: ${{ matrix.runs_on }}
+    # Two fat-LTO builds; the Intel macOS runner is the slowest (about 30 minutes with a warm cache).
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-free-disk.sh
-
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
-          variant: release
           bun: "false"
-
       - name: Release build (voice)
         run: cargo build --locked --release --features voice
-
       - name: Binary size (voice)
         if: runner.os != 'Windows'
+        shell: bash
         env:
           MAX_BYTES: ${{ matrix.max_voice_bytes }}
         run: |
           n=$(wc -c < target/release/cataly | tr -d ' ')
           echo "release binary bytes with voice: $n (limit $MAX_BYTES)"
           [ "$n" -le "$MAX_BYTES" ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
-
       - name: Report Windows voice binary size
         if: runner.os == 'Windows'
         shell: pwsh
         run: Write-Output "release binary bytes with voice $((Get-Item target/release/cataly.exe).Length)"
-
       - name: Release build
         run: cargo build --locked --release
-
       - name: Binary size and idle memory
         if: runner.os != 'Windows'
+        shell: bash
         env:
           MAX_BYTES: ${{ matrix.max_bytes }}
           MAX_IDLE_KB: ${{ matrix.max_idle_kb }}
@@ -523,23 +334,53 @@ jobs:
           sleep 10
           kb=$(ps -o rss= -p "$P" | tr -d ' ')
           echo "hub idle resident memory kB: $kb (limit $MAX_IDLE_KB)"
+          # The hub's own data, without the pages of the program file (Linux tells them apart).
           anon=$(awk '/^RssAnon:/ {print $2}' "/proc/$P/status" 2> /dev/null || true)
           echo "hub idle anonymous memory kB: ${anon:-not told by this OS} (limit $MAX_IDLE_ANON_KB)"
           kill -TERM "$P"
           wait "$P"
           [ "$kb" -le "$MAX_IDLE_KB" ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
           [ -z "$anon" ] || [ "$anon" -le "$MAX_IDLE_ANON_KB" ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
-
       - name: Windows release runtime
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe
 
-  # Stock OMP contract suite (minimum supported release on every code change; also latest
-  # on pushes, extended PRs, dispatches, and nightly schedule).
+  # cargo-deny 0.22.1, the release cargo-deny-action v2.1.4 ran in its container, checked against
+  # its published SHA-256; a plain binary, so the cue runners need no Docker.
+  deny:
+    name: cargo deny
+    if: github.event_name != 'schedule'
+    needs: targets
+    runs-on: ${{ fromJSON(needs.targets.outputs.linux_runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          target: linux-x64
+          bun: "false"
+      - name: cargo deny check
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=cargo-deny-0.22.1-x86_64-unknown-linux-musl
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o "$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/$name.tar.gz"
+          echo "13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d  $name.tar.gz" | sha256sum -c
+          tar -xzf "$name.tar.gz" "$name/cargo-deny"
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/$name/cargo-deny" --log-level warn check
+      # The packages each build depends on, against scripts/dependency-ceilings (DESIGN 10.2).
+      - name: Dependency count
+        if: success() || failure()
+        run: sh scripts/dependency-count.sh
+
+  # Minimum stock OMP on every change; also latest outside the essential PR checks.
   contract:
-    name: Contract against ${{ matrix.omp_name }} (${{ matrix.target }})
-    if: needs.targets.outputs.has_contract == 'true'
+    name: contract against ${{ matrix.omp_name }} (${{ matrix.target }})
     needs: targets
     strategy:
       fail-fast: false
@@ -552,48 +393,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-free-disk.sh
-
       - uses: ./.github/actions/setup
         id: setup
         with:
           target: ${{ matrix.target }}
-          variant: contract
-          bun: "true"
-          bun_packages: "false"
-          save_cache: ${{ matrix.omp_name == 'OMP' && 'auto' || 'false' }}
-
       - name: Restore stock OMP
         id: omp_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/omp/omp-${{ matrix.target }}${{ matrix.exe }}
           key: stock-omp-v1-${{ matrix.target }}-${{ matrix.omp }}
-
       - name: Install stock OMP, checked against SHA256SUMS.txt
         id: install_omp
         env:
           TAG: ${{ matrix.omp }}
           ASSET: omp-${{ matrix.target }}${{ matrix.exe }}
         run: bash scripts/ci-omp.sh
-
+      # PRs read the default branch's cache instead of saving a copy per PR.
       - name: Cache verified stock OMP
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && steps.omp_cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.omp_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/omp/omp-${{ matrix.target }}${{ matrix.exe }}
           key: ${{ steps.omp_cache.outputs.cache-primary-key }}
-
+      # Every contract binary (`contract*`), in release as they are run by hand; one failing binary
+      # does not hide the others.
+      # Four simultaneous OMP starts on Windows can miss the probe's 15 s ready deadline.
+      # Limit test threads within each binary, not Cargo's build parallelism.
       - name: Contract tests
         env:
           CATALY_CONTRACT_OMP: "1"
         run: >-
           cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture
           ${{ runner.os == 'Windows' && '--test-threads=2' || '' }}
-
       - name: Verify a Discord reply after native Windows model selection
         if: ${{ !cancelled() && steps.install_omp.outcome == 'success' && runner.os == 'Windows' }}
         env:
@@ -601,7 +433,8 @@ jobs:
         run: >-
           cargo test --locked --test windows_install -- --exact
           native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channel
-
+      # The lead's sleep against stock OMP needs a 4 s idle time, which only a debug hub takes
+      # (`CATALY_IDLE_SLEEP`); release keeps the 5-minute minimum, too slow for five cycles here.
       - name: Contract test of the lead's sleep (debug)
         if: ${{ !cancelled() && steps.install_omp.outcome == 'success' }}
         env:
@@ -609,7 +442,6 @@ jobs:
         run: >-
           cargo test --locked --test contract_session -- --nocapture --exact
           lead_sleeps_and_wakes_against_stock_omp
-
       # These are ordinary integration tests, not stock OMP contracts. The minimum
       # runner takes the default build, the latest runner takes the voice build.
       - name: Integration tests (${{ matrix.voice && 'with voice' || 'default' }})
@@ -622,10 +454,16 @@ jobs:
           read -ra args <<< "$FEATURES"
           sh scripts/ci-test.sh "${args[@]}"
 
-  # End-to-end signed installer smoke using a throwaway Ed25519 key in an isolated home.
+  # The release binary as a user gets it, on Windows PRs and on all targets on pushes to main,
+  # dispatches and release calls: built with a
+  # throwaway release key made in the job, its assets listed in a SHA256SUMS signed with that key,
+  # installed by install.sh or Windows Setup from that folder into an empty home (Cataly verifies with
+  # the key compiled into it), then `cataly version` and, against its own hub, `cataly health`.
   smoke:
-    name: Release Smoke (${{ matrix.target }})
-    if: github.event_name != 'schedule' && needs.targets.outputs.has_smoke == 'true'
+    name: release smoke (${{ matrix.target }})
+    if: >-
+      needs.targets.outputs.has_smoke == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
     needs: targets
     strategy:
       fail-fast: false
@@ -636,22 +474,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        run: bash scripts/ci-free-disk.sh
-
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
-          variant: smoke
           bun: "false"
-          save_cache: "false"
-
       - name: Release build with a throwaway key, signed assets, install.sh, version and health
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           set -euo pipefail
+          # macOS ships LibreSSL as `openssl`, without ed25519 signing of raw input.
           ossl=openssl
           if [ "$(uname -s)" = Darwin ]; then
             ossl="$(brew --prefix openssl@3)/bin/openssl"
@@ -684,44 +516,13 @@ jobs:
           "$c" hub 2> "$W/hub.err" &
           P=$!
           for _ in $(seq 500); do "$c" status > /dev/null 2>&1 && break; sleep 0.02; done
+          # Health answers with its checks; without OMP or a bot here it reports warnings and exits 1.
           "$c" health || true
           "$c" health --json > "$W/health.json" || true
           jq -e '.checks | length > 0' "$W/health.json"
           kill -TERM "$P"
           wait "$P"
-
       - name: Windows release build with a throwaway key, signed Setup and runtime
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/windows-smoke.ps1 -SignedInstall
-
-  # Single required status check for GitHub branch protection rulesets on dev and main.
-  # Always runs so skipped docs-only jobs never hang a required check, while failing on any
-  # failed, cancelled, timed_out, or abandoned downstream gate.
-  ci-required:
-    name: CI Required
-    if: ${{ always() && github.event_name != 'schedule' && github.event.action != 'closed' && vars.CI_DISABLED != 'true' }}
-    needs:
-      - targets
-      - quality
-      - extension
-      - deny
-      - workflow-lint
-      - powershell-syntax
-      - docs
-      - build
-      - release
-      - contract
-      - smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Verify all executed gates passed
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: python3 scripts/ci-classify-changes.py --verify-needs

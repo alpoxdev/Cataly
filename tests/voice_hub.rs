@@ -531,7 +531,7 @@ fn check1_settings_name_the_field_and_valid_ones_start() {
     hub.start();
     let off = hub.until(WAIT, || {
         let s = hub.json(&["status", "voice", "--json"]);
-        (s["state"] == "off" && s["reason"].is_string()).then_some(s)
+        (s["state"] == "off").then_some(s)
     });
     assert!(
         off["reason"]

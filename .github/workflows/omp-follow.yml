@@ -1,17 +1,16 @@
-name: OMP Compatibility Follow
+name: omp follow
 
-run-name: "OMP Compatibility Follow (CI #${{ github.event.workflow_run.run_number }})"
-
-# Follows stock OMP releases (DESIGN 3.4 and 10.5). After a nightly or manually dispatched
-# ci run on main, `decide` reads that run's `contract against latest OMP` jobs. A release
-# newer than TESTED (src/omp/mod.rs) that passed on all five targets opens or updates the
-# pull request "Mark OMP vX.Y.Z as tested" from branch omp/tested; one that failed on any
-# target opens or updates the issue "OMP vX.Y.Z breaks the contract suite".
-# Set repository variable OMP_FOLLOW_DISABLED=true to pause this automation.
+# Follows each stock OMP release (DESIGN 3.4 and 10.5). After a nightly or manually dispatched ci
+# run on main, `decide` reads that run's `contract against latest OMP` jobs. A release newer than
+# TESTED (src/omp/mod.rs) that passed on all five targets gets the pull request "Mark OMP vX.Y.Z as
+# tested" from the branch omp/tested; one that failed on any target gets the issue "OMP vX.Y.Z
+# breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open
+# pull request or issue is updated, never duplicated. Pull request and push runs are never read.
+# The logic is scripts/omp-follow.sh; only `bump` and `report` can write, each to its own kind.
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [ci]
     types: [completed]
     branches: [main]
 
@@ -21,20 +20,15 @@ concurrency:
   group: omp-follow
   cancel-in-progress: false
 
-env:
-  GIT_CONFIG_COUNT: "1"
-  GIT_CONFIG_KEY_0: init.defaultBranch
-  GIT_CONFIG_VALUE_0: main
-
 jobs:
   decide:
-    name: Read Stock OMP Contract Run
+    name: read the contract run
+    # Not in a fork unless it sets FORK_CI to `on` (see ci.yml); `bump` and `report` wait on this job.
     if: >-
-      vars.OMP_FOLLOW_DISABLED != 'true' &&
-      vars.CI_DISABLED != 'true' &&
+      (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on') &&
       contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
@@ -55,10 +49,10 @@ jobs:
         run: sh scripts/omp-follow.sh decide "$RUN_ID" >> "$GITHUB_OUTPUT"
 
   bump:
-    name: Raise Tested OMP Version
+    name: raise TESTED
     needs: decide
     if: needs.decide.outputs.action == 'bump'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
@@ -76,10 +70,10 @@ jobs:
           sh scripts/omp-follow.sh bump "$VERSION" "$RUNNER_TEMP/body.md"
 
   report:
-    name: Report Stock OMP Compatibility Break
+    name: report the break
     needs: decide
     if: needs.decide.outputs.action == 'report'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read

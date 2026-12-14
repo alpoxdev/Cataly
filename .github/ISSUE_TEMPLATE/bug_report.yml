@@ -3,13 +3,11 @@ description: Report a crash, unexpected behavior, or platform regression in Cata
 title: "[Bug]: "
 labels:
   - bug
-  - triage
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting an issue. Please do **not** report security vulnerabilities here;
-        use GitHub's private vulnerability reporting flow described in `SECURITY.md`.
+        Please do **not** report security vulnerabilities in a public issue.
         Redact bot tokens, API keys, phone numbers, and personal hostnames before pasting logs.
 
   - type: textarea

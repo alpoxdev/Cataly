@@ -1,17 +1,9 @@
 #!/usr/bin/env bash
 # Sign and notarize the reproducible macOS build before the job records its final digest.
-# When signing credentials are absent and MACOS_SIGNING_REQUIRED is not "true" (or during a
-# package_only dry run), applies a stable ad-hoc identifier so macOS TCC privacy grants stay
-# consistent and emits a clear notice pointing to docs/ci-and-releasing.md.
 set -euo pipefail
 
 fail() { printf 'macOS release: %s\n' "$*" >&2; exit 1; }
 [[ $# == 1 && -f $1 ]] || fail 'expected one Mach-O executable'
-[[ $(uname -s) == Darwin ]] || fail 'requires macOS'
-
-identifier=dev.cataly.hub
-package_only=${PACKAGE_ONLY:-false}
-signing_required=${MACOS_SIGNING_REQUIRED:-false}
 
 team=${CATALY_MACOS_TEAM_ID:-}
 certificate=${CATALY_MACOS_CERTIFICATE:-}
@@ -20,33 +12,18 @@ notary_key=${CATALY_MACOS_NOTARY_KEY:-}
 notary_key_id=${CATALY_MACOS_NOTARY_KEY_ID:-}
 notary_issuer=${CATALY_MACOS_NOTARY_ISSUER_ID:-}
 unset CATALY_MACOS_CERTIFICATE CATALY_MACOS_CERTIFICATE_PASSWORD CATALY_MACOS_NOTARY_KEY
-
-apply_adhoc_identity() {
-    /usr/bin/codesign --force --sign - --identifier "$identifier" -- "$1"
-    /usr/bin/codesign --verify --strict -- "$1"
-}
-
-if [[ $package_only == true ]]; then
-    echo '::notice::macOS Developer ID signing and notarization skipped (package_only dry run); applied stable ad-hoc identifier.'
-    apply_adhoc_identity "$1"
-    exit 0
-fi
-
-# Fully unconfigured: fail loudly if MACOS_SIGNING_REQUIRED=true, otherwise apply ad-hoc identifier.
-# Partial configuration is always an error so a typoed secret name never silently ships unsigned.
-if [[ -z $team && -z $certificate && -z $password &&
+# One approved release uses the 0.2.15 behavior only if signing is entirely unconfigured.
+# A partial configuration is still an error, and all other tags require Apple signing.
+if [[ ${GITHUB_REF:-} == refs/tags/v0.2.19 &&
+    -z $team && -z $certificate && -z $password &&
     -z $notary_key && -z $notary_key_id && -z $notary_issuer ]]; then
-    if [[ $signing_required == true ]]; then
-        fail 'MACOS_SIGNING_REQUIRED is true, but Apple Developer ID / Notary credentials are not configured. See docs/ci-and-releasing.md.'
-    fi
-    echo '::notice::macOS Developer ID signing and Apple notarization skipped: credentials are not configured and MACOS_SIGNING_REQUIRED is not true. Applied stable ad-hoc identifier. See docs/ci-and-releasing.md.'
-    apply_adhoc_identity "$1"
+    echo '::warning::Cataly 0.2.19 is not Developer ID signed or Apple notarized; macOS may require approval or renewed privacy permissions.'
     exit 0
 fi
-
 [[ $team =~ ^[A-Z0-9]{10}$ && -n $certificate ]] || fail 'configure the 10-character team ID and PKCS#12 certificate together'
 [[ -n $notary_key && -n $notary_key_id && -n $notary_issuer ]] ||
     fail 'configure the App Store Connect team API key, its key ID and its issuer ID'
+[[ $(uname -s) == Darwin ]] || fail 'requires macOS'
 
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cataly-codesign.XXXXXX")
@@ -73,6 +50,7 @@ rm -f -- "$work/signing.p12"
 identity=$(/usr/bin/security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: / {print $2}')
 [[ $identity =~ ^[A-Fa-f0-9]{40}$ ]] || fail 'expected exactly one valid Developer ID Application identity'
 
+identifier=dev.cataly.hub
 requirement="identifier \"$identifier\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\""
 /usr/bin/codesign --force --sign "$identity" --keychain "$keychain" --identifier "$identifier" \
     --options runtime --timestamp --requirements "=designated => $requirement" -- "$1"
