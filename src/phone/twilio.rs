@@ -45,15 +45,19 @@ impl Credentials {
         auth_token: Option<&str>,
         api_key: Option<(&str, &str)>,
     ) -> Result<Self, String> {
+        let account_sid = account_sid.trim();
         if !sid(account_sid, "AC") {
             return Err("account_sid: expected AC and 32 hex digits".into());
         }
-        let (user, secret) = match (auth_token, api_key) {
-            (_, Some((key, secret))) if sid(key, "SK") && !secret.trim().is_empty() => {
-                (key.to_string(), secret.trim().to_string())
-            }
-            (_, Some(_)) => {
-                return Err("api_key: expected SK and 32 hex digits, and its secret".into());
+        let (user, secret) = match (auth_token.map(str::trim), api_key) {
+            (_, Some((key, secret))) => {
+                let key = key.trim();
+                let secret = secret.trim();
+                if sid(key, "SK") && !secret.is_empty() {
+                    (key.to_string(), secret.to_string())
+                } else {
+                    return Err("api_key: expected SK and 32 hex digits, and its secret".into());
+                }
             }
             (Some(token), None)
                 if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) =>
@@ -238,7 +242,7 @@ impl Twilio {
     pub(crate) async fn owns(&self, number: &str) -> Result<Option<bool>, String> {
         let path = format!(
             "/IncomingPhoneNumbers.json?{}",
-            form(&[("PhoneNumber", number)])
+            form(&[("PhoneNumber", number.trim())])
         );
         let v = self.send(Method::GET, &path, None, Kind::Read).await?;
         Ok(v.get("incoming_phone_numbers")
@@ -278,15 +282,17 @@ impl Twilio {
             .ok_or_else(|| "Twilio started a call but sent no call SID".into())
     }
 
+    fn call_path(call: &str) -> Result<String, String> {
+        let call = call.trim();
+        if !sid(call, "CA") {
+            return Err("call: expected CA and 32 hex digits".into());
+        }
+        Ok(format!("/Calls/{call}.json"))
+    }
+
     pub(crate) async fn state(&self, call: &str) -> Result<CallState, String> {
-        let v = self
-            .send(
-                Method::GET,
-                &format!("/Calls/{call}.json"),
-                None,
-                Kind::Read,
-            )
-            .await?;
+        let path = Self::call_path(call)?;
+        let v = self.send(Method::GET, &path, None, Kind::Read).await?;
         Ok(CallState {
             status: v
                 .get("status")
@@ -304,15 +310,11 @@ impl Twilio {
 
     /// Ends the call (an absolute change, safe to repeat).
     pub(crate) async fn hang_up(&self, call: &str) -> Result<(), String> {
+        let path = Self::call_path(call)?;
         let body = form(&[("Status", "completed")]);
-        self.send(
-            Method::POST,
-            &format!("/Calls/{call}.json"),
-            Some(body),
-            Kind::Idempotent,
-        )
-        .await
-        .map(|_| ())
+        self.send(Method::POST, &path, Some(body), Kind::Idempotent)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -367,5 +369,110 @@ mod tests {
         let t = stream_twiml("wss://x.example/stream/a&b", "t\"k");
         assert!(t.contains("url=\"wss://x.example/stream/a&amp;b\""));
         assert!(t.contains("value=\"t&quot;k\""));
+    }
+
+    #[test]
+    fn credentials_trim_sid_token_and_api_key() {
+        let acct = format!("AC{}", "0123456789abcdef".repeat(2));
+        let tok = "fedcba9876543210".repeat(2);
+        let key = format!("SK{}", "0123456789abcdef".repeat(2));
+
+        let with_token =
+            Credentials::new(&format!(" {acct} "), Some(&format!("\t{tok}\n")), None).unwrap();
+        let token_file = with_token.file_text();
+        assert!(token_file.contains(&acct));
+        assert!(token_file.contains(&tok));
+        assert!(!token_file.contains(&format!(" {acct}")));
+
+        let with_key = Credentials::new(
+            &format!(" {acct} "),
+            None,
+            Some((&format!(" {key} "), " sec ")),
+        )
+        .unwrap();
+        let key_file = with_key.file_text();
+        assert!(key_file.contains(&acct));
+        assert!(key_file.contains(&key));
+        assert!(!key_file.contains(&format!(" {key}")));
+    }
+
+    #[test]
+    fn call_sid_guard_and_path_normalization() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let acct = format!("AC{}", "0123456789abcdef".repeat(2));
+        let tok = "fedcba9876543210".repeat(2);
+        let call_sid = format!("CA{}", "0123456789abcdef".repeat(2));
+
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                        if let Some(line) = req.lines().next() {
+                            let _ = tx.send(line.to_string());
+                        }
+                        let body = r#"{"status":"completed","incoming_phone_numbers":[]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = crate::relay::http::Base::parse(&format!("http://{addr}")).unwrap();
+            let creds = Credentials::new(&acct, Some(&tok), None).unwrap();
+            let client = Twilio::new(base, creds);
+
+            assert!(client.state("../Accounts.json").await.is_err());
+            assert!(client.hang_up("../Accounts.json").await.is_err());
+            assert!(client.state("CA123").await.is_err());
+            assert!(client.hang_up("CA123").await.is_err());
+            tokio::task::yield_now().await;
+            assert!(rx.try_recv().is_err(), "invalid call SIDs must not connect");
+
+            let _ = client.state(&format!(" {call_sid} ")).await;
+            let state_line = rx.recv().await.unwrap();
+            assert!(
+                state_line.starts_with(&format!(
+                    "GET /2010-04-01/Accounts/{acct}/Calls/{call_sid}.json "
+                )),
+                "unexpected state request line: {state_line}"
+            );
+
+            client.hang_up(&format!(" {call_sid} ")).await.unwrap();
+            let hang_line = rx.recv().await.unwrap();
+            assert!(
+                hang_line.starts_with(&format!(
+                    "POST /2010-04-01/Accounts/{acct}/Calls/{call_sid}.json "
+                )),
+                "unexpected hang_up request line: {hang_line}"
+            );
+
+            let _ = client.owns(" +15555550100 ").await;
+            let owns_line = rx.recv().await.unwrap();
+            assert!(
+                owns_line.starts_with(&format!(
+                    "GET /2010-04-01/Accounts/{acct}/IncomingPhoneNumbers.json?PhoneNumber=%2B15555550100 "
+                )),
+                "unexpected owns request line: {owns_line}"
+            );
+
+            server.abort();
+        });
     }
 }
