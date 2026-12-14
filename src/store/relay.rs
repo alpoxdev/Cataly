@@ -2401,7 +2401,7 @@ mod tests {
         assert!(row("12").await.unwrap().is_none(), "no timer names 12");
         assert!(row("13").await.unwrap().is_some(), "the timer keeps 13");
         let parts = |source: &'static str| store.read(move |q| q.parts("discord", "c", source));
-        assert!(parts("12~abcdef012345").await.unwrap().is_empty());
+        assert_eq!(parts("12~abcdef012345").await.unwrap(), [] as [PartRow; 0]);
         for source in ["13", "13~abcdef012345"] {
             assert!(
                 matches!(parts(source).await.unwrap().as_slice(), [p] if p.state == "confirmed"),
@@ -2417,7 +2417,7 @@ mod tests {
             .unwrap();
         store.maintain(later).await.unwrap();
         assert!(row("13").await.unwrap().is_none(), "gone with the timer");
-        assert!(parts("13~abcdef012345").await.unwrap().is_empty());
+        assert_eq!(parts("13~abcdef012345").await.unwrap(), [] as [PartRow; 0]);
     }
 
     #[tokio::test]
