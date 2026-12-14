@@ -288,7 +288,7 @@ pub(super) fn parse(
     let owner = match kind {
         "github" => Owner::Github(github(errors, s)),
         "pr" => Owner::Pr(Pr {
-            gh: s.string(errors, "gh").unwrap_or("gh").to_string(),
+            gh: gh_command(errors, s),
             own: own(errors, s),
         }),
         "quota" => Owner::Quota(quota(errors, s)),
@@ -312,15 +312,36 @@ fn own(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Own {
     }
 }
 
+fn gh_command(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> String {
+    match s.string(errors, "gh") {
+        Some(g) if g.trim().is_empty() || g.chars().any(char::is_control) => {
+            errors.push(s.error("gh", "expected the gh command or path"));
+            "gh".to_string()
+        }
+        Some(g) => g.trim().to_string(),
+        None => "gh".to_string(),
+    }
+}
+
 /// `owner/name` with GitHub's allowed characters.
 fn repo_name(text: &str) -> Option<String> {
+    let text = text.trim();
     let (owner, name) = text.split_once('/')?;
     let ok = |p: &str| {
         !p.is_empty()
+            && !matches!(p, "." | "..")
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
     (ok(owner) && ok(name)).then(|| text.to_ascii_lowercase())
+}
+
+fn git_ref_ok(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with('-')
+        && !matches!(text, "." | "..")
+        && !text.contains("..")
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn github(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Github {
@@ -341,7 +362,7 @@ fn github(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Github {
         r.finish(errors);
     }
     Github {
-        gh: s.string(errors, "gh").unwrap_or("gh").to_string(),
+        gh: gh_command(errors, s),
         repos,
         notifications: s.bool(errors, "notifications").unwrap_or(true),
         own: own(errors, s),
@@ -377,8 +398,33 @@ fn backup(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Backup> 
     if dir.as_ref().is_some_and(|d| !d.is_absolute()) {
         errors.push(s.error("dir", "must be an absolute path"));
     }
-    let name = s.required_string(errors, "name").map(str::to_string);
-    let email = s.required_string(errors, "email").map(str::to_string);
+    let mut single_line = |key: &str| {
+        let raw = s.required_string(errors, key)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || raw.chars().any(char::is_control) {
+            errors.push(s.error(key, "expected a non-empty single-line value"));
+            return None;
+        }
+        Some(trimmed.to_string())
+    };
+    let name = single_line("name");
+    let email = single_line("email");
+    let remote = match s.string(errors, "remote") {
+        Some(r) if !git_ref_ok(r.trim()) => {
+            errors.push(s.error("remote", "expected a Git remote name or URL"));
+            "origin".to_string()
+        }
+        Some(r) => r.trim().to_string(),
+        None => "origin".to_string(),
+    };
+    let branch = match s.string(errors, "branch") {
+        Some(b) if !git_ref_ok(b.trim()) => {
+            errors.push(s.error("branch", "expected a Git branch name"));
+            "main".to_string()
+        }
+        Some(b) => b.trim().to_string(),
+        None => "main".to_string(),
+    };
     let mut patterns = Vec::new();
     for (i, p) in s
         .strings(errors, "patterns")
@@ -400,8 +446,8 @@ fn backup(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Backup> 
     let max_mib = s.integer(errors, "max_file_mib", 1, 4096).unwrap_or(50);
     Some(Backup {
         dir: dir?,
-        remote: s.string(errors, "remote").unwrap_or("origin").to_string(),
-        branch: s.string(errors, "branch").unwrap_or("main").to_string(),
+        remote,
+        branch,
         name: name?,
         email: email?,
         patterns,
@@ -585,6 +631,37 @@ kind = "pressure"
             errs("[jobs.g]\nkind = \"github\"\nrepos = [{ repo = \"nope\" }]\n"),
             ["jobs.g.repos[0].repo: expected owner/name"]
         );
+        for bad_repo in ["../x", "me/..", "."] {
+            assert_eq!(
+                errs(&format!(
+                    "[jobs.g]\nkind = \"github\"\nrepos = [{{ repo = \"{bad_repo}\" }}]\n"
+                )),
+                ["jobs.g.repos[0].repo: expected owner/name"],
+                "{bad_repo}"
+            );
+        }
+        assert!(
+            errs("[jobs.g]\nkind = \"github\"\nrepos = [{ repo = \"me/tool\" }]\ngh = \"  \"\n")
+                .contains(&"jobs.g.gh: expected the gh command or path".to_string())
+        );
+        assert!(
+            errs("[jobs.p]\nkind = \"pr\"\ngh = \"  \"\n")
+                .contains(&"jobs.p.gh: expected the gh command or path".to_string())
+        );
+        let bad_backup = errs(&format!(
+            "[jobs.b]\nkind = \"backup\"\ndir = \"{PATH_PREFIX}/b\"\nname = \"   \"\nemail = \"a\\nb\"\nremote = \"--upload-pack=sh\"\nbranch = \"-f\"\n"
+        ));
+        for expected in [
+            "jobs.b.name",
+            "jobs.b.email",
+            "jobs.b.remote",
+            "jobs.b.branch",
+        ] {
+            assert!(
+                bad_backup.iter().any(|e| e.starts_with(expected)),
+                "{expected}: {bad_backup:?}"
+            );
+        }
         let bad = errs(
             "[jobs.b]\nkind = \"backup\"\ndir = \"rel\"\nname = \"n\"\nemail = \"e\"\npatterns = [\"(\"]\n",
         );
