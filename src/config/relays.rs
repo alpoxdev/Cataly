@@ -60,6 +60,16 @@ pub(crate) struct SlackSettings {
     pub(crate) allow: Vec<String>,
 }
 
+fn dedup_preserve<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 impl SlackSettings {
     pub(crate) fn intake(&self) -> bool {
         self.owner.is_some()
@@ -67,7 +77,7 @@ impl SlackSettings {
 
     /// The sender allowlist: the owner, then the listed members (SLACK-08).
     pub(crate) fn senders(&self) -> Vec<String> {
-        self.owner.iter().chain(&self.allow).cloned().collect()
+        dedup_preserve(self.owner.iter().chain(&self.allow).cloned())
     }
 }
 
@@ -193,7 +203,7 @@ pub(super) fn parse(
                 .as_array()
                 .and_then(|a| a.iter().map(tg_value).collect());
             match list {
-                Some(l) => telegram.chats = l,
+                Some(l) => telegram.chats = dedup_preserve(l),
                 None => errors.push(t.error("chats", "expected a list of Telegram chat IDs")),
             }
         }
@@ -215,8 +225,11 @@ pub(super) fn parse(
             }
         }
         if let Some(allow) = s.strings(errors, "allow") {
-            if allow.iter().all(|a| slack_id(a)) {
-                slack.allow = allow;
+            if allow
+                .iter()
+                .all(|a| a.starts_with(['U', 'W']) && slack_id(a))
+            {
+                slack.allow = dedup_preserve(allow);
             } else {
                 errors.push(s.error("allow", "expected Slack member IDs"));
             }
@@ -290,6 +303,22 @@ mod tests {
         ] {
             assert!(paths.contains(&p), "{paths:?}");
         }
+        for bad_allow in ["C0123ABCD", "B0123ABCD"] {
+            let err =
+                crate::config::parse(&format!("[slack]\nallow = [\"{bad_allow}\"]\n")).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.path == "slack.allow"),
+                "{bad_allow}: {err:?}"
+            );
+        }
+        let deduped = crate::config::parse(
+            "[telegram]\nchats = [5, \"5\", \"-6\", -6]\n\
+             [slack]\nowner = \"U0OWNER\"\nallow = [\"U0OTHER\", \"U0OWNER\", \"U0OTHER\"]\n",
+        )
+        .unwrap();
+        assert_eq!(deduped.telegram.chats, [5, -6]);
+        assert_eq!(deduped.slack.allow, ["U0OTHER", "U0OWNER"]);
+        assert_eq!(deduped.slack.senders(), ["U0OWNER", "U0OTHER"]);
     }
 
     #[test]
