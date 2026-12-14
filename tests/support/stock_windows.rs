@@ -59,8 +59,31 @@ fn status(hub: &TestHub, args: &[&str]) -> Option<Value> {
 }
 
 fn ready_lead(hub: &TestHub, replaced: Option<&Value>) -> Value {
+    struct Last<'a>(&'a std::cell::RefCell<String>);
+    impl Drop for Last<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "last chat status before ready_lead gave up: {}",
+                    self.0.borrow()
+                );
+            }
+        }
+    }
+    let last = std::cell::RefCell::new(String::from("<not polled>"));
+    let _last = Last(&last);
     hub.until(WAIT, || {
-        let lead = status(hub, &["chat", "status", "--json"])?;
+        let out = hub.cli(&["chat", "status", "--json"]);
+        if !out.status.success() {
+            *last.borrow_mut() = format!(
+                "exit {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return None;
+        }
+        let lead: Value = serde_json::from_slice(&out.stdout).unwrap();
+        *last.borrow_mut() = lead.to_string();
         let session = &lead["session"];
         (lead["phase"] == "live"
             && session["runtime"] == "headless"
