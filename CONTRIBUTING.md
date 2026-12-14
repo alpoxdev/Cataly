@@ -57,30 +57,41 @@ and on manual dispatch, across the five release targets: `linux-x64` (`ubuntu-24
 (`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`), `darwin-x64` (`macos-15-intel`), and
 `windows-x64` (`windows-latest`).
 
-- Docs-only pull requests run `Changed Paths & Targets`, `Documentation Checks`
-  (`scripts/ci-docs-check.py`), and `CI Required`, skipping Rust and platform build jobs while still
-  satisfying required branch checks.
-- Code pull requests default to `Changed Paths & Targets`, `Quality Guardrails`,
-  `Cargo Deny & Dependency Ceilings`, `Workflow Lint`, `PowerShell Syntax`, `Documentation Checks`,
-  `Build & Test` on both Linux architectures, `Build & Test with Voice` on `linux-x64`, and minimum
-  OMP contracts on Linux. `Provenance Check` runs separately in `.github/workflows/provenance.yml`.
-  Touching macOS or Windows files expands the PR matrix automatically; you can also add the `macos`,
-  `windows`, or `ci:all` labels and re-run all jobs.
-- Pushes to `dev` or `main` and manual dispatches with `os=release` (the default) run all checks on
-  both Linux architectures, Apple Silicon, and Windows. `os=all` also runs Intel Mac. A dispatch can
-  instead select one family: `linux`, `macos` (both architectures), or `windows`.
-- Nightly runs check the minimum and latest stock OMP contracts on all five targets.
-- `CI Required` is the single rollup status check for branch protection on `dev` and `main`.
+- `Changed Paths & Targets` runs `scripts/test_ci_classify_changes.py` and classifies changed paths
+  via `scripts/ci-classify-changes.py` for pull requests (`base...head`), first-attempt `dev`
+  pushes (compared against the last successful `dev` push run with `--no-renames`), and `main`
+  pushes. See [`docs/ci-and-releasing.md`](docs/ci-and-releasing.md#branch-protection-and-path-classification)
+  for the complete change-type-to-jobs matrix.
+- Docs-only changes run `Changed Paths & Targets`, `Documentation Checks`
+  (`scripts/ci-docs-check.py`), and `CI Required`. Auxiliary workflows, tooling configs (`deny.toml`,
+  `clippy.toml`, `.githooks/*`), non-embedded `extension/` test/config files, and `npm/` packaging
+  each run only their matching gates without building the OS matrix.
+- Portable Rust changes run `Quality Guardrails`, Linux `Build & Test` (`linux-x64`, `linux-arm64`),
+  `Build & Test with Voice (linux-x64)`, and minimum stock OMP contracts on Linux. Touching macOS,
+  Windows, Voice, or installer paths expands the matching targets automatically; PR labels `macos`,
+  `windows`, or `ci:all`/`ci:full` expand targets manually on rerun.
+- Non-doc pushes to `main`, core CI/Cargo/lock/toolchain edits, unrecognized paths, release tags,
+  `dev` reruns, and manual dispatches (`os=release` default, `os=all` for Intel Mac, or one OS
+  family) run the full safety-net matrix. Nightly runs test minimum and latest stock OMP on all
+  five targets.
+- `CI Required` (`scripts/ci-classify-changes.py --verify-needs`) is the single rollup status check
+  for branch protection on `dev` and `main`, allowing intentionally skipped jobs while rejecting any
+  failure, cancellation, timeout, empty pass, or unexpectedly skipped active gate. `Provenance Check`
+  runs separately in `.github/workflows/provenance.yml`.
 
-Every Rust/Bun job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`,
-`Swatinem/rust-cache` (writing caches on first-attempt pushes to `main` and `dev`), and Bun (`1.4.5`)
-with its cache per `extension/bun.lock`.
+Every Rust job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`,
+`Swatinem/rust-cache` with shared cache groups (`build`, `voice-build`, `release`, `contract`) saved
+only on first-attempt pushes to `main` to stay within GitHub's 10 GB quota, and optional Bun
+(`1.4.5`) with package cache restoration enabled only for jobs that run `bun install`.
 
 - `Quality Guardrails`: `cargo fmt --all -- --check`, `cargo metadata --locked`, `cargo clippy`
-  (default and `--workspace --features voice`), `cargo doc` with `RUSTDOCFLAGS=-D warnings`, Bun
-  extension install/typecheck/tests/`bun audit --audit-level=critical`,
+  (default and `--workspace --features voice`), `cargo doc` with `RUSTDOCFLAGS=-D warnings`,
   `node --check npm/cataly/bin/cataly.js`, and the CI/packaging Rust tests (`workflow_guards`,
-  `package`, `release_ci`, `ci_watch`, `omp_follow`).
+  `package`, `release_ci`, `ci_watch`, `omp_follow`, `publish`). Workflow-only and npm-only runs
+  skip the heavy Clippy/Rustdoc steps and execute formatting plus the guard tests.
+- `Extension (Bun)`: standalone `ubuntu-24.04` job running `bun install --frozen-lockfile`,
+  `bun run typecheck`, `bun test`, `bun audit --audit-level=critical`, and `node --check
+  npm/cataly/bin/cataly.js` without Rust setup.
 - `Cargo Deny & Dependency Ceilings`: advisories, bans, licences and sources (cargo-deny 0.22.1,
   verified by SHA-256), then `scripts/dependency-count.sh` against `scripts/dependency-ceilings`. A
   pull request that changes a count updates `scripts/dependency-ceilings` and `docs/third-party.md`
@@ -91,9 +102,10 @@ with its cache per `extension/bun.lock`.
   and `scripts/windows-smoke.ps1` under both Windows PowerShell 5.1 and PowerShell 7.
 - `Documentation Checks`: `scripts/ci-docs-check.py` (UTF-8 encoding, relative Markdown/HTML links,
   `CHANGELOG.md`, and `release-notes/v<version>.md`).
-- `Build & Test (<target>)` and `Build & Test with Voice (<target>)`: format check, clippy, full
-  test suite via `scripts/ci-test.sh` (Unix) or native `cargo test` (Windows), and Bun extension
-  checks.
+- `Build & Test (<target>)` and `Build & Test with Voice (<target>)`: full test suite via
+  `scripts/ci-test.sh` (Unix) or native `cargo test` (Windows), target-specific `fmt`/`clippy` on
+  non-`linux-x64` runners (already covered by `Quality Guardrails` on `linux-x64`), and native
+  macOS/Windows Bun bridge checks when `extension/` changed.
 - `Release Build & Budgets (<target>)`: both release builds, binary size limits, and idle memory
   budgets (or `scripts/windows-smoke.ps1` on Windows).
 - `Contract against OMP (<target>)` and `Contract against latest OMP (<target>)`: every `contract*`
