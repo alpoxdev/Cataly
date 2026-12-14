@@ -1,5 +1,6 @@
 //! `[update]` (IR-21, IR-22: the daily release notice).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use super::{ConfigError, LOG_DESTINATION, Language, Section};
@@ -126,24 +127,20 @@ pub(super) fn parse(
             }
         }
         if let Some(names) = u.strings(errors, "destinations") {
-            let mut dedup = Vec::new();
-            let mut has_empty = false;
-            for name in names {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    has_empty = true;
-                } else if trimmed != LOG_DESTINATION
-                    && !dedup.iter().any(|existing| existing == trimmed)
-                {
-                    dedup.push(trimmed.to_string());
+            let mut seen = HashSet::new();
+            let mut destinations = Vec::new();
+            for name in names.iter().map(|name| name.trim()) {
+                if name == LOG_DESTINATION || !seen.insert(name) {
+                    continue;
+                }
+                if name.is_empty() {
+                    errors.push(u.error("destinations", "destination name cannot be empty"));
+                } else {
+                    destinations.push(name.to_string());
                 }
             }
-            if has_empty {
-                errors.push(u.error("destinations", "destination name cannot be empty"));
-            } else {
-                // Names are checked against `[destinations]` once that table is read.
-                update.destinations = Some(dedup);
-            }
+            // Names are checked against `[destinations]` once that table is read.
+            update.destinations = Some(destinations);
         }
         u.finish(errors);
     }
