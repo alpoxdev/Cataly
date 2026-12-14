@@ -123,7 +123,21 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
             Some("cataly setup --model provider/id, then cataly config reload"),
         ));
     }
+    if let Some(c) = sandbox_check(crate::sys::host::macos_seatbelt_sandboxed()) {
+        out.push(c);
+    }
     out
+}
+
+fn sandbox_check(sandboxed: bool) -> Option<Check> {
+    sandboxed.then(|| {
+        check(
+            "sandbox",
+            "warn",
+            "the hub is running inside a macOS Seatbelt sandbox; child tools and services it starts inherit those restrictions",
+            Some("restart the hub outside the agent sandbox (for a user service: cataly service refresh)"),
+        )
+    })
 }
 
 /// The configured lead's line in `cataly health`. Never a warning: a lead that cannot start alerts
@@ -733,5 +747,15 @@ mod tests {
         let checks = super::hub_checks(&ctx, &ctx.config());
         assert_eq!(find(&checks, "lead"), None, "no intake, no lead needed");
         assert_eq!(find(&checks, "discord.token"), None);
+    }
+
+    #[test]
+    fn sandbox_check_warns_only_when_sandboxed() {
+        assert_eq!(super::sandbox_check(false), None);
+        let warning = super::sandbox_check(true).unwrap();
+        assert_eq!(warning.name, "sandbox");
+        assert_eq!(warning.level, "warn");
+        assert!(warning.detail.contains("Seatbelt sandbox"));
+        assert!(warning.next.as_deref().is_some_and(|n| !n.is_empty()));
     }
 }

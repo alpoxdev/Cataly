@@ -452,6 +452,32 @@ mod platform;
 pub(crate) use platform::{cpu, disk};
 pub(crate) use platform::{memory, process_memory};
 
+#[cfg(target_os = "macos")]
+fn probe_macos_seatbelt() -> bool {
+    let pid = std::process::id().to_string();
+    let result = std::process::Command::new("/bin/ps")
+        .args(["-o", "pid=", "-p", &pid])
+        .output();
+    matches!(result, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether this process is running under an inherited macOS Seatbelt profile.
+///
+/// XNU blocks execution of setuid binaries such as `/bin/ps` with `EPERM` inside Seatbelt
+/// sandboxes (even permissive ones), causing sandboxed child tools to fail unexpectedly while
+/// the hub itself appears healthy.
+pub(crate) fn macos_seatbelt_sandboxed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static SANDBOXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SANDBOXED.get_or_init(probe_macos_seatbelt)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn cpu() -> std::future::Ready<Cpu> {
     std::future::ready(Cpu {
@@ -612,5 +638,37 @@ mod tests {
             assert!(anon > 0 && anon < resident, "{anon} of {resident}");
         }
         assert!(disk(Path::new("/")).unwrap().total > 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "invoked inside sandbox-exec by detects_macos_seatbelt_via_sandbox_exec"]
+    fn seatbelt_child_probe() {
+        assert!(probe_macos_seatbelt());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detects_macos_seatbelt_via_sandbox_exec() {
+        assert!(!macos_seatbelt_sandboxed());
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(allow default)",
+                exe.to_str().unwrap(),
+                "--exact",
+                "sys::host::tests::seatbelt_child_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "sandbox-exec child probe failed ({:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
