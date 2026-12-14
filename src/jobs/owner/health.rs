@@ -123,9 +123,6 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
             Some("cataly setup --model provider/id, then cataly config reload"),
         ));
     }
-    if let Some(c) = sandbox_check(crate::sys::host::macos_seatbelt_sandboxed()) {
-        out.push(c);
-    }
     out
 }
 
@@ -134,7 +131,7 @@ fn sandbox_check(sandboxed: bool) -> Option<Check> {
         check(
             "sandbox",
             "warn",
-            "the hub is running inside a macOS Seatbelt sandbox; child tools and services it starts inherit those restrictions",
+            "macOS denied the hub permission to start /bin/ps; an inherited Seatbelt sandbox may also restrict child tools and services",
             Some("restart the hub outside the agent sandbox (for a user service: cataly service refresh)"),
         )
     })
@@ -226,6 +223,9 @@ async fn checks_and_host(ctx: &Ctx) -> Result<(Vec<Check>, Low), JobsError> {
     let config = ctx.config();
     let now = crate::sys::now_ms();
     let mut out = hub_checks(ctx, &config);
+    if let Some(c) = sandbox_check(crate::sys::host::macos_seatbelt_sandboxed().await) {
+        out.push(c);
+    }
     let rows = ctx.store.read(crate::store::Reads::jobs).await?;
     for (name, job) in &config.jobs {
         let Some(every) = job.trigger.every().filter(|_| job.enabled) else {
