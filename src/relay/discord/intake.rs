@@ -76,7 +76,8 @@ pub(crate) struct Env<T: Runtime> {
 pub(crate) struct DiscordRelay {
     pub(crate) rest: Arc<Rest>,
     pub(crate) bot: Snowflake,
-    owner: Snowflake,
+    /// The owner's accounts: `owner`, then `allow`.
+    owners: Vec<Snowflake>,
     pub(crate) checks: Checks,
     /// `[discord] follow_threads`: only then may an answer go into a thread started from its request.
     pub(crate) follow_threads: bool,
@@ -110,7 +111,7 @@ impl Relay for DiscordRelay {
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let raw: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         let parent = row.parent.as_deref().and_then(Snowflake::parse);
-        types::normalise(&raw, parent, self.owner)
+        types::normalise(&raw, parent, &self.owners)
     }
 
     /// The time in the message's own ID.
@@ -430,6 +431,8 @@ pub(crate) struct Intake<T: Runtime> {
     pub(super) rest: Arc<Rest>,
     pub(super) bot: Snowflake,
     pub(super) owner: Snowflake,
+    /// The owner's accounts: `owner`, then `allow`.
+    pub(super) owners: Vec<Snowflake>,
     pub(super) application: Snowflake,
     /// Buttons work: the application has no interactions endpoint URL (DISC-OUT req. 68).
     pub(super) buttons: bool,
@@ -513,11 +516,12 @@ impl<T: Runtime> Intake<T> {
         stop: &watch::Receiver<bool>,
     ) -> Result<Arc<Self>, Stop> {
         let settings = config.discord.clone();
+        let owners = settings.owners();
         let owner = settings
             .owner
             .ok_or_else(|| Stop::Fatal("no owner configured".into()))?;
         let rest = (env.rest)(config).map_err(Stop::Fatal)?;
-        let (bot, application, buttons) = account(&rest, owner).await?;
+        let (bot, application, buttons) = account(&rest, &owners).await?;
         let bound = env
             .store
             .relay(RelayWrite::Bind {
@@ -533,22 +537,14 @@ impl<T: Runtime> Intake<T> {
             )));
         }
         let (scope, unreadable) = listed(&rest, &settings.channels).await?;
-        let gateway_url = if settings.api_base.is_some() {
-            let url = rest
-                .gateway_url()
-                .await
-                .map_err(|e| rest_stop("reading the Gateway URL", &e))?;
-            WsUrl::parse(&url).map_err(Stop::Fatal)?
-        } else {
-            WsUrl::parse("wss://gateway.discord.gg").map_err(Stop::Fatal)?
-        };
+        let gateway_url = gateway_url(&rest, &settings).await?;
         let token = rest.token().to_string();
         let threadless = Arc::new(Threadless::default());
         let pipeline = Arc::new(Pipeline::new(
             Arc::new(DiscordRelay {
                 rest: Arc::clone(&rest),
                 bot,
-                owner,
+                owners: owners.clone(),
                 checks: config.outgoing.clone(),
                 follow_threads: settings.follow_threads,
                 threadless: Arc::clone(&threadless),
@@ -581,6 +577,7 @@ impl<T: Runtime> Intake<T> {
             rest,
             bot,
             owner,
+            owners,
             application,
             buttons,
             pipeline,
@@ -1316,9 +1313,11 @@ impl<T: Runtime> Intake<T> {
         let Some((message, _)) = types::ids(raw) else {
             return true;
         };
-        let mut gate = types::gate(raw, self.owner);
+        let mut gate = types::gate(raw, &self.owners);
+        // Voice follows `owner` alone: its route binds one user.
         if gate == Gate::Owner
             && let Some(tap) = &self.tap.0
+            && types::gate(raw, &[self.owner]) == Gate::Owner
             && let Some(mut command) = types::voice_command(raw, self.owner, read_at.is_some())
         {
             let retired = self
@@ -1430,7 +1429,7 @@ impl<T: Runtime> Intake<T> {
             },
         };
         // Its own MESSAGE_CREATE: any thread started from it is shown from here on.
-        if parent.is_none() && types::gate(&raw, self.owner) == Gate::Owner {
+        if parent.is_none() && types::gate(&raw, &self.owners) == Gate::Owner {
             self.threadless.request(message);
         }
         self.take(&raw, channel, parent, Some(read_at)).await;
@@ -1440,7 +1439,7 @@ impl<T: Runtime> Intake<T> {
     /// An owner message from an unknown channel: one bounded lookup; a thread under a listed parent
     /// is adopted (DISC-IN req. 10). Results are cached for 256 channels.
     async fn adopt(&self, channel: Snowflake, raw: &Value) -> Option<Snowflake> {
-        if !self.settings().follow_threads || types::gate(raw, self.owner) != Gate::Owner {
+        if !self.settings().follow_threads || types::gate(raw, &self.owners) != Gate::Owner {
             return None;
         }
         let cached = {
@@ -1594,7 +1593,8 @@ impl<T: Runtime> Intake<T> {
             return;
         }
         let channel = interaction.channel;
-        let owner = interaction.user == Some(self.owner) && !interaction.user_is_bot;
+        let owner =
+            interaction.user.is_some_and(|u| self.owners.contains(&u)) && !interaction.user_is_bot;
         let message = interaction.id.to_string();
         let room = channel.to_string();
         let sent_ms = interaction.id.sent_ms();
@@ -1785,9 +1785,20 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
     }
 }
 
+async fn gateway_url(rest: &Rest, settings: &DiscordSettings) -> Result<WsUrl, Stop> {
+    if settings.api_base.is_none() {
+        return WsUrl::parse("wss://gateway.discord.gg").map_err(Stop::Fatal);
+    }
+    let url = rest
+        .gateway_url()
+        .await
+        .map_err(|e| rest_stop("reading the Gateway URL", &e))?;
+    WsUrl::parse(&url).map_err(Stop::Fatal)
+}
+
 /// The bot account and application checks (DISC-IN req. 1-2; DISC-OUT req. 68): the bot ID, the
 /// application ID, and whether buttons arrive over the Gateway.
-async fn account(rest: &Rest, owner: Snowflake) -> Result<(Snowflake, Snowflake, bool), Stop> {
+async fn account(rest: &Rest, owners: &[Snowflake]) -> Result<(Snowflake, Snowflake, bool), Stop> {
     let me = rest
         .me()
         .await
@@ -1798,7 +1809,7 @@ async fn account(rest: &Rest, owner: Snowflake) -> Result<(Snowflake, Snowflake,
     if me.get("bot").and_then(Value::as_bool) != Some(true) {
         return Err(Stop::Fatal("the token is not a bot account".into()));
     }
-    if bot == owner {
+    if owners.contains(&bot) {
         return Err(Stop::Fatal("the configured owner is the bot itself".into()));
     }
     let app = rest
