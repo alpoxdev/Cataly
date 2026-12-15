@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Cataly can watch an independent OMP journal paired in settings with your request, including
+  one already waiting when the watch starts or its connection returns. The notice wakes
+  Cataly without waiting for the next progress report. The terminal keeps the controls.
+
 ## 0.2.22 (2026-12-15)
 
 - `[discord] allow` lists further Discord accounts of the owner. Their messages and button

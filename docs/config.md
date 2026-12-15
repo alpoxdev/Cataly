@@ -290,6 +290,7 @@ backup = false
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
 | `path` | string | `"omp"` | an absolute path, or a command name without `/` looked up on `PATH` | The OMP executable the hub starts sessions with. | `--omp` |
+| `journals.<name>` | table | none | one owner message and one journal | [Questions in an independent OMP terminal](#questions-in-an-independent-omp-terminal) | |
 
 ```toml
 [omp]
@@ -1632,6 +1633,61 @@ Every job has `kind` and these common keys:
 | `templates` | table | built-in wording | keys: event names of this job; values: text with `{field}` slots (`{{` / `}}` for literal braces) | Your own wording per event. |
 
 Command jobs (`cron`, `once`, `probe`) also run with `CATALY_JOB=<name>` set.
+
+### Questions in an independent OMP terminal
+
+An independent OMP terminal can pause for an answer between progress reports.
+Pair the original owner message with one source in the hub configuration. The
+name identifies both the grant and the watch. Use 1 to 64 ASCII letters, digits,
+periods, underscores or hyphens, starting with a letter or digit.
+
+```toml
+[omp.journals.desk]
+message = "discord:123/456"
+path = "/home/me/sessions/2026-01-02T03-04-05-678Z_515fa5b2-1621-44d4-bff4-d593ab699986.jsonl"
+```
+
+Use the absolute, canonical path of one OMP journal owned by the hub user. The
+reader checks the file and matches its session header to its filename. It reads
+at most 64 KiB for that header and 64 KiB from the end of the same open file.
+
+For a remote terminal, configure a **dedicated read-only export** instead of
+`path`. Give the key access to only that journal. The server must restrict the
+key to a forced command that returns just its last 65,536 bytes, with no shell,
+PTY or forwarding. The SSH request is always the literal marker
+`cataly-questions-v1`. An ordinary shell account or a Cataly worker key does
+not provide this export. Use an absolute path for the dedicated identity and
+the pinned host file. Cataly ignores SSH configuration and agent identities.
+
+```toml
+[omp.journals.laptop]
+message = "discord:123/789"
+ssh = "reader@laptop.example.org"
+identity_file = "/home/me/keys/reader"
+known_hosts = "/home/me/keys/reader_hosts"
+```
+
+After the settings take effect, Cataly can call `job.questions` with just the
+configured `name` and matching `message`. The hub checks the original owner
+handoff before saving anything. It checks the binding again on every read,
+including after a restart. Removing or replacing the grant makes an existing
+watch unavailable. Stop it and start a new watch to change the source.
+
+The first read is immediate. Successful reads repeat after ten seconds. The
+latest records must include a complete, newline-terminated `ask` call or start
+and any later result. Failed reads, oversized remote responses and SSH timeouts
+(10 seconds) report a gap once and back off up to one minute. On reconnect an
+open question is noticed even without another write. The urgent `stream.line`
+event names the job and request. It omits the form and reply. The last question
+digest survives hub restarts. A journal alone cannot prove the terminal is live.
+Before relaying, Cataly calls `job.question` with the same `name` and `message`.
+It checks the active watch and reads the same source again. Only visible question
+text and choices are returned as untrusted data, not answers or raw forms. A
+completed question returns no pending question. If only the execution marker
+fits in the tail or the form is unsupported, the details are unavailable.
+The watch cannot answer it. List watches with `jobs` and remove them with `job.stop`. Before rolling
+back, stop these watches and remove the new `omp.journals` settings. Older
+hubs skip the unfamiliar filter shape and reject unknown settings.
 
 ### Command jobs
 

@@ -4,6 +4,8 @@
 //! are kept in the store with their used restarts and start again with the hub unless they ended.
 //! The lead's tool forwards start, stop and list.
 
+mod questions;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -42,7 +44,7 @@ const SPILL_MAX: usize = 4 * 1024 * 1024;
 struct Spec {
     name: String,
     argv: Vec<String>,
-    filter: String,
+    filter: Filter,
     restarts: u32,
     delay_s: u64,
     silence_m: Option<u64>,
@@ -61,6 +63,14 @@ struct Spec {
     run: String,
 }
 
+// Old hubs require a regex string. A question watch must never fall back to forwarding raw lines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Filter {
+    Lines(String),
+    Questions(questions::Watch),
+}
+
 #[derive(Debug, Clone)]
 struct State {
     phase: &'static str,
@@ -70,6 +80,8 @@ struct State {
     stop: watch::Sender<bool>,
     /// The start this state belongs to; a stopped start's task never touches a later one.
     run: String,
+    /// The grant that started this watch, including when restored from disk.
+    binding: Option<String>,
 }
 
 /// Running stream jobs.
@@ -100,15 +112,27 @@ fn spec_of(input: &Value) -> Result<Spec, String> {
     if !valid {
         return Err("name: 1 to 64 letters, digits, '-', '_' or '.'".into());
     }
-    let argv: Vec<String> = p::ARGV.list(input);
-    if argv.is_empty() || argv.len() > ARGV_MAX {
-        return Err("argv: the command and its arguments, 1 to 64 words (no shell)".into());
-    }
-    let filter = p::FILTER.text(input).unwrap_or(".").to_string();
-    regex::RegexBuilder::new(&filter)
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|e| format!("filter: {e}"))?;
+    let (argv, filter) = if matches!(p::OP.text(input), Some("job.questions" | "job.question")) {
+        let allowed = [p::OP.name(), p::NAME.name(), p::MESSAGE.name()];
+        if input
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| !allowed.contains(&key.as_str())))
+        {
+            return Err("question watches take a configured journal name and message only".into());
+        }
+        (Vec::new(), Filter::Questions(questions::Watch::default()))
+    } else {
+        let argv = p::ARGV.list(input);
+        if argv.is_empty() || argv.len() > ARGV_MAX {
+            return Err("argv: the command and its arguments, 1 to 64 words (no shell)".into());
+        }
+        let pattern = p::FILTER.text(input).unwrap_or(".");
+        regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| format!("filter: {e}"))?;
+        (argv, Filter::Lines(pattern.to_owned()))
+    };
     let restarts = p::RESTARTS.uint(input).unwrap_or(5);
     let delay_s = p::DELAY.uint(input).unwrap_or(10);
     let silence_m = p::SILENCE.uint(input);
@@ -192,6 +216,7 @@ impl Streams {
                             next_restart: None,
                             stop: watch::channel(true).0,
                             run: spec.run,
+                            binding: None,
                         },
                     );
                 }
@@ -202,7 +227,17 @@ impl Streams {
     }
 
     pub(crate) async fn start(self: &Arc<Self>, input: &Value) -> Result<String, String> {
-        let spec = spec_of(input)?;
+        let mut spec = spec_of(input)?;
+        let watching = if let Filter::Questions(watch) = &mut spec.filter {
+            let owner = super::owner::original_word(&self.store, input).await?;
+            watch.authorize(&self.jobs.ctx().config(), &spec.name, owner.tag())?;
+            if p::OP.text(input) == Some("job.question") {
+                return self.current_question(&spec).await;
+            }
+            true
+        } else {
+            false
+        };
         let _registry = self.registry.write().await;
         {
             let running = self.lock();
@@ -235,6 +270,9 @@ impl Streams {
             .map_err(|e| e.to_string())?;
         let name = spec.name.clone();
         self.spawn(spec);
+        if watching {
+            return Ok(format!("watching {name} for pending OMP questions"));
+        }
         Ok(format!(
             "stream job {name} started; matching lines arrive as [event stream.line]"
         ))
@@ -303,6 +341,10 @@ impl Streams {
                 next_restart: None,
                 stop,
                 run: spec.run.clone(),
+                binding: match &spec.filter {
+                    Filter::Questions(watch) => Some(watch.binding.clone()),
+                    Filter::Lines(_) => None,
+                },
             },
         );
         stopped
@@ -359,22 +401,27 @@ impl Streams {
         }
     }
 
-    /// Keeps the restarts used and the ended mark with the job, so the hub's next start honours them.
-    async fn keep_progress(&self, spec: &Spec) {
+    /// Keep a notice and its observation in the same commit. A stopped start writes neither.
+    async fn save_progress(&self, spec: &Spec, notice: Option<crate::store::NewEvent>) -> bool {
         let write = serde_json::to_string(spec).map(|saved| LeadWrite::StreamProgress {
             name: spec.name.clone(),
             run: spec.run.clone(),
             spec: saved,
+            notice: notice.map(Box::new),
         });
         let result = match write {
             Ok(write) => self.store.lead(write).await.map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
-        if let Err(e) = result {
-            log::warn(
-                "stream job progress not kept",
-                &[("job", &spec.name), ("error", &e)],
-            );
+        match result {
+            Ok(done) => done == crate::store::lead::LeadDone::Count(1),
+            Err(e) => {
+                log::warn(
+                    "stream job progress not kept",
+                    &[("job", &spec.name), ("error", &e)],
+                );
+                false
+            }
         }
     }
 
@@ -390,7 +437,11 @@ impl Streams {
         if self.stopping(&stopped) || !self.owns(&spec) {
             return;
         }
-        let Ok(filter) = regex::RegexBuilder::new(&spec.filter)
+        let Filter::Lines(pattern) = &spec.filter else {
+            self.watch_questions(spec, stopped).await;
+            return;
+        };
+        let Ok(filter) = regex::RegexBuilder::new(pattern)
             .size_limit(1 << 20)
             .build()
         else {
@@ -435,7 +486,7 @@ impl Streams {
                     return;
                 }
                 spec.ended = true;
-                self.keep_progress(&spec).await;
+                self.save_progress(&spec, None).await;
                 let reason = format!("exited ({exit}) and no restart is left");
                 self.emit(EventKind::StreamEnded, &spec, !spec.low, &reason)
                     .await;
@@ -445,7 +496,7 @@ impl Streams {
             let wait = backoff.delay_at(attempt.min(10));
             attempt += 1;
             spec.used = attempt;
-            self.keep_progress(&spec).await;
+            self.save_progress(&spec, None).await;
             self.update(&spec, |s| {
                 s.restarts = attempt;
                 s.phase = "waiting";
@@ -724,6 +775,13 @@ mod tests {
         assert!(spec_of(&json!({"name": "x", "argv": ["a"], "restarts": 101})).is_err());
     }
 
+    fn line_filter(spec: &Spec) -> regex::Regex {
+        let Filter::Lines(pattern) = &spec.filter else {
+            panic!("expected ordinary line job")
+        };
+        regex::Regex::new(pattern).unwrap()
+    }
+
     fn saved_path(ended: Ended) -> (String, PathBuf) {
         let Ended::Saved(note, Some(path)) = ended else {
             panic!("not saved")
@@ -839,7 +897,7 @@ mod tests {
             "filter": "tail\\r$",
         }))
         .unwrap();
-        let filter = regex::Regex::new(&spec.filter).unwrap();
+        let filter = line_filter(&spec);
         let child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
         let mut stop_rx = streams.register(&spec);
         assert_eq!(
@@ -898,7 +956,7 @@ mod tests {
             "argv": ["sh", "-c", "head -c 204800 /dev/zero | tr '\\0' x; cat >/dev/null; printf 'tail\\r\\n'"],
         }))
         .unwrap();
-        let filter = regex::Regex::new(&spec.filter).unwrap();
+        let filter = line_filter(&spec);
         let mut child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
         let gate = child.take_stdin().unwrap();
         let mut stop_rx = streams.register(&spec);
@@ -1014,7 +1072,7 @@ mod tests {
         assert!(kept.is_empty(), "{kept:?}");
     }
 
-    async fn kept_specs(ctx: &Arc<crate::jobs::Ctx>) -> Vec<Spec> {
+    pub(super) async fn kept_specs(ctx: &Arc<crate::jobs::Ctx>) -> Vec<Spec> {
         ctx.store
             .read(crate::store::Reads::stream_jobs)
             .await
@@ -1082,7 +1140,7 @@ mod tests {
         let new = spec_of(&input).unwrap();
         save(&ctx, &new).await;
         old.ended = true;
-        streams.keep_progress(&old).await;
+        streams.save_progress(&old, None).await;
         let kept = kept_specs(&ctx).await;
         assert!(
             kept.len() == 1 && !kept[0].ended && kept[0].run == new.run,
@@ -1090,7 +1148,7 @@ mod tests {
         );
         let mut new = new;
         new.used = 2;
-        streams.keep_progress(&new).await;
+        streams.save_progress(&new, None).await;
         assert_eq!(kept_specs(&ctx).await[0].used, 2);
     }
 
@@ -1173,7 +1231,7 @@ mod tests {
         let old = spec_of(&sleeper("same")).unwrap();
         save(&ctx, &old).await;
         let stopped = streams.register(&old);
-        let filter = regex::Regex::new(&old.filter).unwrap();
+        let filter = line_filter(&old);
         let mut line = Line::new(spill_dir.clone(), "same");
         streams
             .read_chunk(&old, &filter, &mut line, b"before stop\n")
