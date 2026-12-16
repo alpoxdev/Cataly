@@ -264,13 +264,10 @@ pub(crate) fn split_parts(text: &str, limit: usize) -> Option<Vec<SplitPart>> {
 /// refuses, stays as written. `None` when nothing would show.
 pub(crate) fn telegram_html(text: &str) -> Option<String> {
     let mut html = Html::default();
-    let (mut start, mut i) = (0, 0);
-    while i < text.len() {
+    let fence = |n| n >= 3;
+    let mut start = 0;
+    while let Some(i) = find_backticks(text, start, fence) {
         let run = backtick_run(text, i);
-        if run < 3 {
-            i += step(text, i);
-            continue;
-        }
         html.lines(text.get(start..i).unwrap_or_default());
         let lang = language(text, i + run).filter(|l| {
             text.get(i + run + l.len()..)
@@ -280,7 +277,7 @@ pub(crate) fn telegram_html(text: &str) -> Option<String> {
         if text.get(body..).is_some_and(|r| r.starts_with('\n')) {
             body += 1;
         }
-        let end = fence_at(text, body).unwrap_or(text.len());
+        let end = find_backticks(text, body, fence).unwrap_or(text.len());
         let code = text.get(body..end).unwrap_or_default();
         let code = code.strip_suffix('\n').unwrap_or(code);
         if !code.is_empty() {
@@ -297,8 +294,7 @@ pub(crate) fn telegram_html(text: &str) -> Option<String> {
                 "</pre>"
             });
         }
-        i = end + backtick_run(text, end);
-        start = i;
+        start = end + backtick_run(text, end);
     }
     html.lines(text.get(start..).unwrap_or_default());
     html.shown.then_some(html.out)
@@ -315,23 +311,10 @@ fn step(text: &str, at: usize) -> usize {
     }
 }
 
-/// The next run of three or more backticks from `from`: the end of a block.
-fn fence_at(text: &str, from: usize) -> Option<usize> {
-    let mut i = from;
+/// Find a whole run without matching a shorter delimiter inside a longer one.
+fn find_backticks(text: &str, mut i: usize, matches: impl Fn(usize) -> bool) -> Option<usize> {
     while i < text.len() {
-        if backtick_run(text, i) >= 3 {
-            return Some(i);
-        }
-        i += step(text, i);
-    }
-    None
-}
-
-/// The next run of exactly `n` backticks from `from`: the end of an inline code span.
-fn closing_run(text: &str, from: usize, n: usize) -> Option<usize> {
-    let mut i = from;
-    while i < text.len() {
-        if backtick_run(text, i) == n {
+        if matches(backtick_run(text, i)) {
             return Some(i);
         }
         i += step(text, i);
@@ -371,7 +354,7 @@ fn closer(text: &str, at: usize, mark: &str) -> Option<usize> {
     while let Some(rest) = text.get(i..).filter(|r| !r.is_empty()) {
         let run = backtick_run(text, i);
         if run > 0 {
-            i = closing_run(text, i + run, run).map_or(i + run, |end| end + run);
+            i = find_backticks(text, i + run, |n| n == run).map_or(i + run, |end| end + run);
             continue;
         }
         if rest.starts_with(mark) {
@@ -475,7 +458,7 @@ impl Html {
     /// with no close is text.
     fn code(&mut self, text: &str, at: usize, nest: Nest) -> Option<usize> {
         let run = backtick_run(text, at);
-        let Some(close) = closing_run(text, at + run, run) else {
+        let Some(close) = find_backticks(text, at + run, |n| n == run) else {
             self.text(text.get(at..at + run)?);
             return Some(run);
         };
