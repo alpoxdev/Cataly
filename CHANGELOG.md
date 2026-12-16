@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Backups scan files for secret-shaped strings faster. Without custom patterns, the
+  hub no longer makes a text copy of binary files during the scan.
 - Managed Superkit updates accept translated top-level READMEs, including the Chinese
   README added in v0.7.6, after matching their contents to the pinned commit.
 
