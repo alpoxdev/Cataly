@@ -411,7 +411,7 @@ impl<R: Runtime> Lanes<R> {
             };
             // Checks can run across a config reload. Capture the stricter policy before
             // recording the result, including results that will never need a card.
-            let quiet = rec.submission()?.quiet || self.cataly_takes(rec.discord_thread()).await;
+            let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
             let s = rec.submission()?;
             s.quiet = quiet;
             s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
@@ -578,31 +578,35 @@ impl<R: Runtime> Lanes<R> {
         let mut cards = Vec::new();
         let language = self.cfg().hub.language;
         for row in self.proof_candidates().await {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
+            let Ok(mut rec) = serde_json::from_str::<Record>(&row.record) else {
                 continue;
             };
             if !rec.needs_proof_card() {
                 continue;
             }
-            let rec = if rec
+            let mut unresolved = false;
+            if rec
                 .submissions
                 .iter()
                 .any(|s| !s.quiet && rec.shows_card(s))
-                && self.cataly_takes(rec.discord_thread()).await
             {
-                match self.protect_proofs(&rec.key).await {
-                    Ok(protected) => protected,
-                    Err(why) => {
-                        crate::log::warn(
-                            "could not protect proof",
-                            &[("lane", &rec.key), ("error", &why)],
-                        );
-                        continue;
+                match self.thread_category(rec.discord_thread()).await {
+                    Category::Unresolved => unresolved = true,
+                    Category::Known(id) if self.cfg().lead_takes_lane_threads(id) => {
+                        rec = match self.protect_proofs(&rec.key).await {
+                            Ok(protected) => protected,
+                            Err(why) => {
+                                crate::log::warn(
+                                    "could not protect proof",
+                                    &[("lane", &rec.key), ("error", &why)],
+                                );
+                                continue;
+                            }
+                        };
                     }
+                    Category::Known(_) => {}
                 }
-            } else {
-                rec
-            };
+            }
             for s in &rec.submissions {
                 if !rec.shows_card(s) {
                     continue;
@@ -621,13 +625,19 @@ impl<R: Runtime> Lanes<R> {
                 } else {
                     ProofStatus::Progress
                 };
+                // A cold cache must not permanently reclassify earlier work. Keep
+                // review buttons usable, but defer final public posts until resolved.
+                if unresolved && !s.quiet && !matches!(status, ProofStatus::Review) {
+                    continue;
+                }
+                let quiet = s.quiet || unresolved;
                 cards.push(ProofCard {
                     key: rec.key.clone(),
                     run: s.run.clone(),
                     id: s.id.clone(),
                     thread: rec.thread.clone(),
-                    body: s.body_in(language, s.quiet),
-                    quiet: s.quiet,
+                    body: s.body_in(language, quiet),
+                    quiet,
                     status,
                     created_at_ms: s.created_at_ms,
                     attempt_room: s.attempt_room.clone(),

@@ -293,6 +293,46 @@ fn catalys_threads_show_only_owner_checks_even_after_a_mode_change() {
 }
 
 #[test]
+fn a_cold_lookup_temporarily_hides_a_previously_public_review() {
+    let fake = FakeDiscord::start();
+    let (mut hub, config) = category_hub(&fake);
+    hub.write_config(&config("cataly", "work"));
+    hub.start();
+    ready(&hub);
+    let thread = open(
+        &hub,
+        &fake,
+        &hub.root.join("work"),
+        "pending",
+        &json!([{ "kind": "owner", "text": "review changes" }]),
+    );
+    submit(&hub, "pending", "public evidence");
+    let first = card(&fake, &thread, "public evidence");
+    let id = first["id"].as_str().unwrap();
+    assert!(hub.stop().success());
+
+    let path = format!("/channels/{CH}");
+    fake.fail_reads(&path, 403);
+    hub.start();
+    ready(&hub);
+    let hidden = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread).into_iter().find(|m| {
+            m["id"] == id && contains(m, "review changes") && !contains(m, "public evidence")
+        })
+    });
+    assert_eq!(button(&hidden, 0), button(&first, 0));
+    assert!(hub.stop().success());
+
+    fake.allow_reads(&path);
+    hub.start();
+    ready(&hub);
+    let restored = card(&fake, &thread, "public evidence");
+    assert_eq!(restored["id"], id);
+    assert_eq!(creates(&fake, &thread, "review changes"), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn taking_a_pending_proof_redacts_it_even_if_work_takes_the_thread_back() {
     let fake = FakeDiscord::start();
     let (mut hub, config) = category_hub(&fake);
