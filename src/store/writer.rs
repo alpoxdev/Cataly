@@ -496,10 +496,11 @@ fn queue_released_outputs(tx: &Transaction<'_>, paths: Vec<String>) -> rusqlite:
 }
 
 fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
-    let select = |state: &str| -> rusqlite::Result<Vec<super::RunRecord>> {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT {RUN_COLUMNS} FROM job_runs WHERE state = ?1 ORDER BY id"
-        ))?;
+    // The parameter alone cannot prove membership in the job_runs_open partial index.
+    let mut stmt = tx.prepare(&format!(
+        "SELECT {RUN_COLUMNS} FROM job_runs WHERE state IN ('running', 'finished') AND state = ?1 ORDER BY id"
+    ))?;
+    let mut select = |state: &str| -> rusqlite::Result<Vec<super::RunRecord>> {
         stmt.query_map([state], run_from_row)?.collect()
     };
     let broken = select("running")?;

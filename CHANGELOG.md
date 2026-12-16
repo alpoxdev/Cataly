@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The event router reads pending destinations in order without scanning past completed
+  deliveries. Restart recovery skips settled job runs and deliveries too.
 - Cataly can watch an independent OMP journal paired in settings with your request, including
   one already waiting when the watch starts or its connection returns. The notice wakes
   Cataly without waiting for the next progress report. The terminal keeps the controls.
