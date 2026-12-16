@@ -1062,7 +1062,7 @@ impl Session {
             settling: AtomicBool::new(false),
             settings,
         });
-        tokio::spawn(event_loop(Arc::clone(&inner), events));
+        crate::sys::spawn_detached(event_loop(Arc::clone(&inner), events));
         let session = Arc::new(Self { inner });
         let deadline = session
             .inner
@@ -1970,7 +1970,7 @@ impl Inner {
             return;
         }
         let me = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             me.readback_queued.store(false, Ordering::Release);
             let _ = me.readback().await;
         });
@@ -1985,7 +1985,7 @@ impl Inner {
             return;
         }
         let me = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             loop {
                 tokio::time::sleep(SETTLE_TICK).await;
                 {
@@ -2054,7 +2054,7 @@ impl Inner {
         }
         let pending = store.recording_turn(&file);
         let store = store.clone();
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             Self::record_turn_end(&store, file, message, continuing).await;
             drop(pending);
         });

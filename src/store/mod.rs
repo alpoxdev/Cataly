@@ -352,9 +352,12 @@ impl Store {
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; \
              PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout={WRITE_WAIT_MS}; \
-             PRAGMA cache_size=-{CACHE_KIB};"
+             PRAGMA cache_size=-64;"
         ))?;
+        // Schema creation touches every table and index once. Don't fill the
+        // long-lived writer's cache with those pages before any job runs.
         schema::migrate(&mut conn, backup_dir)?;
+        conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
         let commit_latency = Latency::default();
         let (tx, handle) = writer::start(
             conn,

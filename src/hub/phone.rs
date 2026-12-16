@@ -556,7 +556,7 @@ impl Phone {
 
     /// The escalation loop: due ones are dropped, moved or called.
     pub(crate) async fn run(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-        tokio::spawn(line(Arc::clone(&hub), stop.clone()));
+        crate::sys::spawn_detached(line(Arc::clone(&hub), stop.clone()));
         loop {
             tokio::select! {
                 _ = stop.changed() => return Ok(()),
@@ -799,7 +799,7 @@ fn start(
     }
     let (hub, keep_days) = (Arc::clone(hub), settings.keep_days);
     let stop = hub.shutdown.clone();
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         let outcome = phone::call::run(plan, stop).await;
         finish_call(&hub, &outcome, inbound).await;
         if !inbound && keep_days == 0 {

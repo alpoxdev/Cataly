@@ -59,7 +59,7 @@ pub(crate) async fn bind(token: String) -> Result<Listener, String> {
                 continue;
             };
             let (tx, token, claimed) = (tx.clone(), Arc::clone(&token), Arc::clone(&claimed));
-            tokio::spawn(async move {
+            crate::sys::spawn_detached(async move {
                 if let Some(ws) = serve(conn, &token, &claimed).await {
                     let _ = tx.try_send(Ok(ws));
                 }

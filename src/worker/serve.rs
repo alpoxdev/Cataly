@@ -1294,7 +1294,7 @@ async fn spawn(
         let _ = to_hub.shutdown().await;
     });
     let (worker2, mux2) = (Arc::clone(worker), mux.clone());
-    tokio::spawn(async move {
+    crate::sys::spawn_detached(async move {
         // The hub's end of input closes the child; so do the end of its output (it exited or was
         // killed) and the worker stream's end.
         let (mut input, mut output) = (input, output);

@@ -296,7 +296,7 @@ impl Client {
         let (read, mut write) = tokio::io::split(stream);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>> = Arc::default();
         let (lines, mut rx) = mpsc::channel::<String>(16);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             while let Some(line) = rx.recv().await {
                 if write.write_all(line.as_bytes()).await.is_err() {
                     break;
@@ -304,7 +304,7 @@ impl Client {
             }
         });
         let answers = Arc::clone(&pending);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let mut reader = BufReader::new(read);
             while let Line::Text(line) = crate::proto::read_line(&mut reader, LINE_MAX).await {
                 let Ok(reply) = serde_json::from_str::<Response>(&line) else {
@@ -1830,7 +1830,7 @@ impl Workers {
                 self.settle(name, &link.hello.version).await;
                 self.reached(name, true);
                 self.changed.send_modify(|n| *n += 1);
-                tokio::spawn(Arc::clone(self).watch(Arc::clone(&link), accepted));
+                crate::sys::spawn_detached(Arc::clone(self).watch(Arc::clone(&link), accepted));
                 Ok((link, Some(made)))
             }
             Err(e) => {
