@@ -792,8 +792,23 @@ impl Rest {
         list(v, "Discord sent no channel list")
     }
 
-    /// Creates one text channel inside the category `parent`. Never repeated after an uncertain
-    /// outcome: a second run finds the channel by name instead.
+    /// Never retry an uncertain creation: the next setup finds the channel by name.
+    async fn create_guild_channel(
+        &self,
+        guild: Snowflake,
+        body: Value,
+    ) -> Result<Value, RestError> {
+        self.call(
+            "POST guilds/channels",
+            Method::POST,
+            &format!("/guilds/{guild}/channels"),
+            Some(body),
+            Kind::Once,
+        )
+        .await
+    }
+
+    /// Creates one text channel inside the category `parent`.
     pub(crate) async fn create_text_channel(
         &self,
         guild: Snowflake,
@@ -801,20 +816,14 @@ impl Rest {
         topic: &str,
         parent: Snowflake,
     ) -> Result<Value, RestError> {
-        self.call(
-            "POST guilds/channels",
-            Method::POST,
-            &format!("/guilds/{guild}/channels"),
-            Some(
-                json!({ "name": name, "type": 0, "topic": topic, "parent_id": parent.to_string() }),
-            ),
-            Kind::Once,
+        self.create_guild_channel(
+            guild,
+            json!({ "name": name, "type": 0, "topic": topic, "parent_id": parent.to_string() }),
         )
         .await
     }
 
-    /// Creates one forum (channel type 15) inside the category `parent`, with a tag of each name
-    /// in `tags`, under the same never-repeated rule as a text channel.
+    /// Creates one forum (channel type 15) with a tag for each name in `tags`.
     pub(crate) async fn create_forum(
         &self,
         guild: Snowflake,
@@ -832,47 +841,27 @@ impl Rest {
         if let Some(parent) = parent {
             body.insert("parent_id".into(), json!(parent.to_string()));
         }
-        self.call(
-            "POST guilds/channels",
-            Method::POST,
-            &format!("/guilds/{guild}/channels"),
-            Some(Value::Object(body)),
-            Kind::Once,
-        )
-        .await
+        self.create_guild_channel(guild, Value::Object(body)).await
     }
 
-    /// Creates one category (channel type 4), under the same never-repeated rule as a channel: a
-    /// second run finds the category by name.
+    /// Creates one category (channel type 4).
     pub(crate) async fn create_category(
         &self,
         guild: Snowflake,
         name: &str,
     ) -> Result<Value, RestError> {
-        self.call(
-            "POST guilds/channels",
-            Method::POST,
-            &format!("/guilds/{guild}/channels"),
-            Some(json!({ "name": name, "type": 4 })),
-            Kind::Once,
-        )
-        .await
+        self.create_guild_channel(guild, json!({ "name": name, "type": 4 }))
+            .await
     }
 
-    /// Creates one voice channel, under the same never-repeated rule as a text channel.
+    /// Creates one voice channel (channel type 2).
     pub(crate) async fn create_voice_channel(
         &self,
         guild: Snowflake,
         name: &str,
     ) -> Result<Value, RestError> {
-        self.call(
-            "POST guilds/channels",
-            Method::POST,
-            &format!("/guilds/{guild}/channels"),
-            Some(json!({ "name": name, "type": 2 })),
-            Kind::Once,
-        )
-        .await
+        self.create_guild_channel(guild, json!({ "name": name, "type": 2 }))
+            .await
     }
 
     /// One server: its roles with their permissions, and its owner.
