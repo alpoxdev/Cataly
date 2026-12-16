@@ -37,23 +37,43 @@ const HOLD_RETRIES: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-/// Startup recovery runs once. Give an installed, potentially usable OMP the normal start budget
-/// to complete a scheduled retry, but report a missing or unsupported executable immediately.
+/// Recovery runs only once. A single start budget can expire during OMP's short retry
+/// sequence (5 + 15 + 45 seconds, before probe time). Allow each advancing retry a
+/// bounded wait. Never delay recovery for a missing/old OMP or the steady 5-minute backoff.
 async fn wait_for_recovery_probe(mut probes: watch::Receiver<Option<Arc<Report>>>) {
     if probes.wait_for(Option::is_some).await.is_err() {
         return;
     }
-    let _ = tokio::time::timeout(
-        STARTUP_BUDGET,
-        probes.wait_for(|latest| {
-            latest.as_ref().is_some_and(|probe| {
-                probe.retry.is_none()
-                    || probe.path.is_none()
-                    || (probe.version.is_some() && !probe.meets_minimum)
-            })
-        }),
-    )
-    .await;
+    let mut previous = 1;
+    for _ in crate::omp::RETRY {
+        let wait = {
+            let latest = probes.borrow_and_update();
+            let Some(report) = latest.as_ref() else {
+                return;
+            };
+            let Some(retry) = report.retry else { return };
+            if report.path.is_none()
+                || (report.version.is_some() && !report.meets_minimum)
+                || retry.attempt <= previous
+                || retry.after_s >= STARTUP_BUDGET.as_secs()
+            {
+                return;
+            }
+            previous = retry.attempt;
+            // An unknown executable still gets only the original bounded wait.
+            if report.meets_minimum {
+                STARTUP_BUDGET + Duration::from_secs(retry.after_s)
+            } else {
+                STARTUP_BUDGET
+            }
+        };
+        if !matches!(
+            tokio::time::timeout(wait, probes.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+    }
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -679,6 +699,44 @@ mod tests {
         report.retry = None;
         reports.send_replace(Some(Arc::new(report)));
         wait.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_waits_through_three_slow_probes_but_not_steady_backoff() {
+        let mut report = probe(None, None).await;
+        report.path = Some("omp.exe".into());
+        report.version = Some(report.minimum.clone());
+        report.meets_minimum = true;
+        report.error = Some("probe timed out".into());
+        let (reports, rx) = watch::channel(None);
+        let mut wait = std::pin::pin!(wait_for_recovery_probe(rx));
+        let mut cx = Context::from_waker(Waker::noop());
+        for (attempt, after_s) in [(2, 5), (3, 15), (4, 45)] {
+            report.retry = Some(Retry {
+                attempt,
+                after_s,
+                at_ms: 0,
+            });
+            reports.send_replace(Some(Arc::new(report.clone())));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(std::time::Duration::from_secs(after_s + 16)).await;
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+        report.retry = None;
+        report.error = None;
+        reports.send_replace(Some(Arc::new(report.clone())));
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+
+        report.retry = Some(Retry {
+            attempt: 5,
+            after_s: 300,
+            at_ms: 0,
+        });
+        report.error = Some("probe timed out".into());
+        reports.send_replace(Some(Arc::new(report)));
+        let start = tokio::time::Instant::now();
+        wait_for_recovery_probe(reports.subscribe()).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

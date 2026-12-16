@@ -159,6 +159,37 @@ async fn attached_child_ends_on_input_close_without_a_forced_kill() {
 }
 
 #[tokio::test]
+async fn probe_distinguishes_a_lingering_helper_from_a_stuck_leader() {
+    let dir = crate::sys::fs::tests::scratch("windows-probe-job");
+    let pid_file = dir.join("leaf.pid");
+    let argv = argv();
+    let env = [(MODE, "tree"), (PID_FILE, pid_file.to_str().unwrap())];
+    let mut child = attach(&argv, None, &env, None, 1024).unwrap();
+    // As in the probe, keep stdout open until the process exits.
+    let _stdout = child.take_stdout();
+    let grace = Duration::from_secs(3);
+    let end = child.close_probe(Duration::from_secs(5), grace).await;
+    assert_eq!(end, (Exit::Code(0), Step::Input));
+    let pid = std::fs::read_to_string(pid_file)
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    timeout(grace, async {
+        while birth(pid).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the helper escaped the job");
+
+    let mut child = attach(&argv, None, &[(MODE, "leaf")], None, 1024).unwrap();
+    let _stdout = child.take_stdout();
+    let (exit, step) = child.close_probe(Duration::from_millis(250), grace).await;
+    assert_eq!(step, Step::Kill);
+    assert_ne!(exit, Exit::Code(0));
+}
+
+#[tokio::test]
 async fn worker_kill_capability_only_acts_while_the_job_is_owned() {
     let argv = argv();
     let child = attach(&argv, None, &[(MODE, "leaf")], None, 1024).unwrap();

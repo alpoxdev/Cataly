@@ -1062,14 +1062,23 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
     hub.stop();
 }
 
-/// With `[lanes] owner_alerts = false` lane alerts that need no action now (a refused goal, a
+/// Without a configured lead, with `[lanes] owner_alerts = false`, alerts that need no action (a refused goal, a
 /// model check) are recorded for the lead but routed to no destination, while an urgent one
 /// (messages kept out by a budget-blocked goal) still posts to the owner's home room, so it never
 /// waits on a lead that is not running. An event's deliveries are written in the same transaction
 /// as the event, so the counts are final once the events show.
 #[test]
 fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
-    let (mut hub, _) = lane_hub("");
+    check_owner_alerts("", 1);
+}
+
+#[test]
+fn owner_alerts_off_keeps_urgent_alerts_for_a_stopped_lead() {
+    check_owner_alerts("[cataly]\nmodel = \"fake/chat\"\nautostart = false\n", 0);
+}
+
+fn check_owner_alerts(lead: &str, urgent_deliveries: i64) {
+    let (mut hub, _) = lane_hub(lead);
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace("[lanes]\n", "[lanes]\nowner_alerts = false\n"));
     let _owner = owner_room(&hub);
@@ -1108,9 +1117,23 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     assert_eq!(routed("작업은 계속합니다"), 0, "a model check was routed");
     assert_eq!(
         routed("아직 받지 못하고"),
-        1,
-        "an urgent alert missed the home room"
+        urgent_deliveries,
+        "wrong home room delivery count for an urgent alert"
     );
+    if !lead.is_empty() {
+        hub.until(WAIT, || {
+            recovery::db(&hub)
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbox i JOIN events e ON i.identity = 'event:' || e.id \
+                     WHERE e.kind = 'work.alert' AND e.subject = 'u-1' AND e.urgent = 1 \
+                     AND i.target = 'lead' AND i.urgent = 1 AND i.state = 'pending')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+                .then_some(())
+        });
+    }
     hub.stop();
 }
 
@@ -1403,6 +1426,92 @@ fn reopen_after_proof(hub: &TestHub) {
     lane(hub, "close", &close).unwrap();
     hub.fixture("omp", "hold", None);
     hub.fixture("omp", "release", None);
+}
+
+#[test]
+fn quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake() {
+    let (mut hub, _) =
+        lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("lane_after_proof_commit"),
+    ));
+    start(&mut hub);
+    open(&hub, "quiet", &json!({}));
+    let _ = lane(
+        &hub,
+        "submit",
+        &json!({ "key": "quiet", "evidence": "private proof /home/someone/proj/test.log" }),
+    );
+    hub.wait_exit(WAIT);
+    let saved = stored_record(&hub, "quiet");
+    assert_eq!(saved["submissions"][0]["receipt"]["render"], "Result");
+    let db = recovery::db(&hub);
+    let notices = || {
+        db.query_row(
+            "SELECT COUNT(*), COUNT(d.event_id) FROM events e
+             LEFT JOIN event_deliveries d ON d.event_id = e.id
+             WHERE e.kind = 'work.submitted' AND e.subject = 'quiet'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(notices(), (1, 0), "no relay may receive the proof");
+
+    hub.env.clear();
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (record(&hub, "quiet")["state"] == "closed").then_some(())
+    });
+    let delivered = hub.until(WAIT, || {
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM inbox WHERE target = 'lead'
+                 AND instr(text, '[event work.submitted]') > 0
+                 AND instr(text, 'private proof [path removed]') > 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (count > 0).then_some(count)
+    });
+    assert_eq!(delivered, 1);
+    assert_eq!(notices(), (1, 0));
+    hub.stop();
+}
+
+/// The command passes but leaves tracked changes after the first check for unsent work.
+/// With no result card, Cataly needs both the pass and the subsequent return.
+#[test]
+fn quiet_proof_reports_a_return_before_close_to_cataly() {
+    let (mut hub, work) =
+        lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
+    git(&work, &["init", "-q"]);
+    std::fs::write(work.join("change"), "new work").unwrap();
+    start(&mut hub);
+    open(
+        &hub,
+        "changed",
+        &json!({ "checks": [{ "kind": "command", "argv": ["git", "add", "change"] }] }),
+    );
+    lane(&hub, "submit", &json!({ "key": "changed" })).unwrap();
+    hub.until(WAIT, || {
+        (record(&hub, "changed")["state"] == "rejected").then_some(())
+    });
+    let db = recovery::db(&hub);
+    let mut query = db
+        .prepare("SELECT json_extract(fields, '$.proof') FROM events WHERE kind = 'work.submitted' ORDER BY id")
+        .unwrap();
+    let proofs: Vec<String> = query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(proofs.len(), 2, "{proofs:?}");
+    assert!(proofs[0].contains("pass command git"), "{proofs:?}");
+    assert!(proofs[1].contains("fail unsent work"), "{proofs:?}");
+    hub.stop();
 }
 
 /// Failed proof and unsent work go back to the session; passing proof closes automatically.

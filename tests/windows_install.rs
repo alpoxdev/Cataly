@@ -947,6 +947,36 @@ fn same_release_repairs_current_and_the_missing_bridge_without_resetting_owner_d
 }
 
 #[test]
+#[cfg(debug_assertions)]
+fn crash_after_current_backup_resumes_repair_instead_of_first_install() {
+    let i = Install::new();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    let current = i.root().join("current");
+    std::fs::remove_file(&current).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    let interrupted = i
+        .install()
+        .env("CATALY_FAULT", "install-windows-current-backed-up")
+        .output()
+        .unwrap();
+    assert!(!interrupted.status.success());
+    let backup = saved_current(&i);
+    assert!(backup.is_dir() && !current.exists());
+    // A fresh install would reach switch() and publish a new activation. Repair must
+    // recover the verified previous selection and use the same-release path instead.
+    let repaired = i
+        .install()
+        .env("CATALY_FAULT", "install-windows-current")
+        .output()
+        .unwrap();
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    assert_eq!(std::fs::read(current).unwrap(), V1.as_bytes());
+    assert!(backup.is_dir());
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+}
+
+#[test]
 fn windows_install_does_not_move_an_unrelated_current_folder_or_junction() {
     let i = Install::new();
     let installed = i.install().output().unwrap();

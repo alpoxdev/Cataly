@@ -74,6 +74,11 @@ pub(crate) enum LaneWrite {
         note: Option<String>,
         owner: Option<super::lead::OwnerAdmission>,
     },
+    /// Append a notice only when its lane revision advances.
+    SaveWithNotice {
+        save: Box<LaneWrite>,
+        notice: super::NewEvent,
+    },
     /// Commit a lane pin and release its model-change reservation in one savepoint.
     ModelSave {
         save: Box<LaneWrite>,
@@ -193,17 +198,27 @@ fn novelty(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::Result<LaneDone> {
+pub(crate) fn write(tx: &Transaction<'_>, w: LaneWrite, now: i64) -> rusqlite::Result<LaneDone> {
     Ok(match w {
+        LaneWrite::SaveWithNotice { save, notice } => {
+            if !matches!(save.as_ref(), LaneWrite::Save { note: Some(_), .. }) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let result = write(tx, *save, now)?;
+            if matches!(result, LaneDone::Saved(_)) {
+                super::writer::append_events(tx, vec![notice])?;
+            }
+            result
+        }
         LaneWrite::ModelSave { save, key, id } => {
             if !matches!(save.as_ref(), LaneWrite::Save { .. }) {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let result = write(tx, save, now)?;
+            let result = write(tx, *save, now)?;
             // A refusal leaves the reservation intact. A stale id fails the entire savepoint,
             // rolling back the lane and any history entry along with it.
             if matches!(result, LaneDone::Saved(_)) {
-                super::writer::finish_model_change(tx, key, id)?;
+                super::writer::finish_model_change(tx, &key, &id)?;
             }
             result
         }
@@ -219,16 +234,16 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             note,
             owner,
         } => {
-            let stored = revision(tx, key)?;
+            let stored = revision(tx, &key)?;
             let mut length = match (stored, expect) {
                 (None, None) => 0,
                 (Some(_), None) => return Ok(LaneDone::Refused("the key is in use".into())),
-                (Some(s), Some(e)) if s == *e => s.1,
+                (Some(s), Some(e)) if s == e => s.1,
                 _ => return Ok(LaneDone::Refused(MOVED_ON.into())),
             };
             if let Some(owner) = owner
                 && let super::lead::LeadDone::Refused(why) =
-                    super::lead::spend_once(tx, owner, now)?
+                    super::lead::spend_once(tx, &owner, now)?
             {
                 return Ok(LaneDone::Refused(why));
             }
@@ -247,13 +262,13 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
                  revision = excluded.revision, record = excluded.record",
                 params![key, state, outcome, thread, opened_ms, closed_ms, length, record],
             )?;
-            LaneDone::Saved((*opened_ms, length))
+            LaneDone::Saved((opened_ms, length))
         }
         LaneWrite::Delete { key, expect } => {
-            if revision(tx, key)? != Some(*expect) {
+            if revision(tx, &key)? != Some(expect) {
                 return Ok(LaneDone::Refused(MOVED_ON.into()));
             }
-            tx.execute("DELETE FROM lanes WHERE key = ?1", [key])?;
+            tx.execute("DELETE FROM lanes WHERE key = ?1", [&key])?;
             tx.execute("DELETE FROM lane_history WHERE key = ?1", [key])?;
             LaneDone::Done
         }
@@ -318,10 +333,10 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
         } => {
             let number: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(number), 0) + 1 FROM reports WHERE key = ?1",
-                [key],
+                [&key],
                 |r| r.get(0),
             )?;
-            let new_items = novelty(tx, key, run_id, items)?;
+            let new_items = novelty(tx, &key, &run_id, &items)?;
             tx.execute(
                 "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, new_items, relay) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -356,7 +371,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             if changed == 0 {
                 return Ok(LaneDone::Refused(MOVED_ON.into()));
             }
-            super::writer::append_events(tx, vec![(**notice).clone()])?;
+            super::writer::append_events(tx, vec![*notice])?;
             LaneDone::Done
         }
         LaneWrite::Journal {
@@ -671,6 +686,37 @@ mod tests {
              VALUES ('a', 1, 'r1', 1, 'progress', 'result', '{}', 0, 'not posted');"#,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn proof_notice_failure_rolls_back_the_revision_and_replay_is_silent() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("proof-notice-atomic");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        store.lanes(save("a", None, None)).await.unwrap();
+        let settle = || LaneWrite::SaveWithNotice {
+            save: Box::new(save("a", Some((10, 0)), Some("proof recorded"))),
+            notice: crate::store::tests::event("hub", "work.submitted", &[]),
+        };
+        db.execute_batch(
+            "CREATE TRIGGER fail_proof_notice BEFORE INSERT ON events
+             WHEN NEW.kind = 'work.submitted'
+             BEGIN SELECT RAISE(ABORT, 'forced proof notice failure'); END;",
+        )
+        .unwrap();
+        let error = store.lanes(settle()).await.unwrap_err();
+        assert!(error.to_string().contains("forced proof notice failure"));
+        db.execute_batch("DROP TRIGGER fail_proof_notice").unwrap();
+        // The same revision can still settle, but a replay cannot append another notice.
+        assert_eq!(
+            store.lanes(settle()).await.unwrap(),
+            LaneDone::Saved((10, 1))
+        );
+        assert_eq!(
+            store.lanes(settle()).await.unwrap(),
+            LaneDone::Refused(MOVED_ON.into())
+        );
+        let events = store.read(|r| r.events_after(0, 10)).await.unwrap();
+        assert!(matches!(events.as_slice(), [e] if e.kind == "work.submitted"));
     }
 
     #[tokio::test]

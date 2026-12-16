@@ -40,8 +40,9 @@ pub(crate) const IN_DOUBT_PREFIX: &str = "in-doubt:";
 pub(crate) const IN_DOUBT_NOTICE: &str = "latest:in-doubt";
 /// Durable rollover memo, sent ahead of ordinary queued work in the successor.
 pub(crate) const HANDOFF_PREFIX: &str = "lead-handoff:";
-/// Undelivered messages per target that are not the owner's. Overflow rule: admitting one more
-/// retires the oldest undelivered non-owner message (state `failed`, kept 7 days for its receipt).
+/// Undelivered messages per target that are not the owner's. To admit one more, retire the
+/// oldest ordinary message first, or the oldest urgent one if all are urgent. Failed rows
+/// remain for 7 days for their receipts.
 /// Owner messages and the rollover memo are never retired and do not count.
 pub(crate) const INBOX_CAP: i64 = 200;
 
@@ -585,6 +586,67 @@ fn trim_receipts(
     .map(drop)
 }
 
+// Keep both predicates: the IN list makes inbox_open usable, but only pending rows may retire.
+const RETIRE_LATEST: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?3 \
+    WHERE target = ?1 AND identity = ?2 AND owner = 0 \
+    AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending'";
+
+// Count only the two pending ranges, not settled history. Reserving a slot usually ends here.
+const PENDING_COUNT: &str = "SELECT count(*) FROM inbox \
+    WHERE target IN (CAST(?1 AS TEXT), CAST(?2 AS TEXT)) AND owner = 0 \
+    AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
+    AND (identity IS NULL OR substr(identity, 1, length(?3)) <> ?3)";
+
+// Each (target, state) range in inbox_open is ordered by id. Merge both addresses within
+// each priority, then apply one shared cap. A stopped lead can have a single urgent alert
+// followed by hundreds of ordinary notices; keep the alert without an unbounded exemption.
+// With IS, SQLite can seek to 'pending' without rebuilding the IN list in each arm.
+// The addresses already bind as text and the limit as an integer. Cast those parameters,
+// not the indexed columns: bare parameters make SQLite recompile the cached merge on rebind.
+const RETIRE_OVERFLOW: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?3 WHERE id IN ( \
+    WITH eligible AS NOT MATERIALIZED ( \
+        SELECT id, target FROM inbox WHERE owner = 0 AND (?6 OR urgent = 0) \
+        AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
+        AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4)) \
+    SELECT id FROM eligible WHERE target = CAST(?1 AS TEXT) \
+    UNION ALL SELECT id FROM eligible WHERE target = CAST(?5 AS TEXT) \
+    ORDER BY id LIMIT CAST(?2 AS INTEGER))";
+
+fn reserve_slot(
+    tx: &Transaction<'_>,
+    target: &str,
+    workflow: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let pending: i64 = tx
+        .prepare_cached(PENDING_COUNT)?
+        .query_row(params![target, workflow, HANDOFF_PREFIX], |row| row.get(0))?;
+    let overflow = pending - (INBOX_CAP - 1);
+    if overflow > 0 {
+        let mut retire = tx.prepare_cached(RETIRE_OVERFLOW)?;
+        let ordinary = retire.execute(params![
+            target,
+            overflow,
+            now,
+            HANDOFF_PREFIX,
+            workflow,
+            false
+        ])?;
+        let remaining = overflow - i64::try_from(ordinary).unwrap_or(i64::MAX);
+        if remaining > 0 {
+            retire.execute(params![
+                target,
+                remaining,
+                now,
+                HANDOFF_PREFIX,
+                workflow,
+                true
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
     if let Some(rid) = &a.request_id {
         let earlier: Option<(String, Option<i64>)> = tx
@@ -610,11 +672,8 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
     };
     if let Some(identity) = &a.identity {
         if identity.starts_with(LATEST_PREFIX) {
-            tx.execute(
-                "UPDATE inbox SET state = 'failed', updated_ms = ?3 \
-                 WHERE target = ?1 AND identity = ?2 AND state = 'pending' AND owner = 0",
-                params![target, identity, now],
-            )?;
+            tx.prepare_cached(RETIRE_LATEST)?
+                .execute(params![target, identity, now])?;
         } else {
             let seen: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM once_ids WHERE target = ?1 AND identity = ?2 AND at_ms >= ?3) \
@@ -634,13 +693,7 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
             .as_deref()
             .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
     {
-        tx.execute(
-            "UPDATE inbox SET state = 'failed', updated_ms = ?3 WHERE id IN ( \
-                 SELECT id FROM inbox WHERE target IN (?1, ?5) AND state = 'pending' AND owner = 0 \
-                 AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4) \
-                 ORDER BY id DESC LIMIT -1 OFFSET ?2)",
-            params![a.target, INBOX_CAP - 1, now, HANDOFF_PREFIX, workflow],
-        )?;
+        reserve_slot(tx, &a.target, &workflow, now)?;
     }
     tx.execute(
         "INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms) \
@@ -1066,6 +1119,103 @@ mod tests {
             owner: true,
             identity: identity.map(Into::into),
         })
+    }
+
+    #[test]
+    fn overflow_spares_urgent_while_ordinary_waits() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("urgent-overflow");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let tx = db.transaction()?;
+        // The oldest message is an urgent event. The oldest ordinary one is managed work.
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms)
+             SELECT CASE WHEN i = 2 THEN 'workflow:lead' ELSE 'lead' END, 'hub', '', i = 1,
+                    0, 'event:' || i, 'pending', 0, 0 FROM n",
+            [INBOX_CAP],
+        )?;
+        let note = Admit {
+            target: "lead".into(),
+            sender: "hub".into(),
+            text: "new".into(),
+            identity: None,
+            urgent: false,
+            owner: false,
+            request_id: None,
+            digest: String::new(),
+        };
+        let retired = || {
+            tx.prepare("SELECT id FROM inbox WHERE state = 'failed' ORDER BY id")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+        };
+        assert!(matches!(super::admit(&tx, &note, 1)?, Admitted::Stored(_)));
+        assert_eq!(retired()?, [2]);
+        tx.execute("UPDATE inbox SET urgent = 1 WHERE state = 'pending'", [])?;
+        assert!(matches!(super::admit(&tx, &note, 2)?, Admitted::Stored(_)));
+        assert_eq!(retired()?, [1, 2]);
+        let open: i64 = tx.query_row(
+            "SELECT count(*) FROM inbox WHERE state = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(open, INBOX_CAP);
+        Ok(())
+    }
+
+    #[test]
+    fn admission_merges_pending_rows_without_a_scan() -> Result<(), crate::store::StoreError> {
+        use rusqlite::{Connection, StatementStatus};
+
+        let dir = crate::sys::fs::tests::scratch("admission");
+        let mut db = Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms)
+             VALUES ('x', 'o', '', 0, 1, NULL, 'pending', 0, 0),
+                    ('x', 'c', '', 0, 0, 'lead-handoff:x', 'pending', 0, 0),
+                    ('workflow:x', 'c', '', 0, 0, NULL, 'pending', 0, 0),
+                    ('x', 'c', '', 0, 0, 'latest:k', 'pending', 0, 0),
+                    ('workflow:x', 'c', '', 0, 0, 'latest:k', 'pending', 0, 0),
+                    ('x', 'c', '', 0, 0, 'latest:k', 'sent', 0, 0),
+                    ('x', 'c', '', 0, 0, 'latest:k', 'in_doubt', 0, 0);",
+        )?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1000)
+             INSERT INTO inbox (target, sender, text, urgent, owner, state, created_ms, updated_ms)
+             SELECT 'x', 'c', '', 0, 0, CASE WHEN i <= ?1 THEN 'pending' ELSE 'delivered' END, 0, 0 FROM n",
+            [INBOX_CAP - 2],
+        )?;
+        let note = Admit {
+            target: "x".into(),
+            sender: "c".into(),
+            text: "new".into(),
+            identity: Some("latest:k".into()),
+            urgent: false,
+            owner: false,
+            request_id: None,
+            digest: String::new(),
+        };
+        assert!(matches!(super::admit(&tx, &note, 1)?, Admitted::Stored(_)));
+        // Only the plain copy is replaced. The oldest eligible row across both addresses goes too.
+        let retired = tx
+            .prepare("SELECT id FROM inbox WHERE state = 'failed' ORDER BY id")?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(retired, [3, 4]);
+        // A cache hit alone does not guarantee that SQLite reused the compiled plan.
+        assert!(matches!(super::admit(&tx, &note, 2)?, Admitted::Stored(_)));
+        // The second replacement frees its own slot and needs no eviction.
+        for (sql, runs) in [(RETIRE_LATEST, 2), (PENDING_COUNT, 2), (RETIRE_OVERFLOW, 1)] {
+            let stmt = tx.prepare_cached(sql)?;
+            assert_eq!(stmt.get_status(StatementStatus::Run), runs);
+            assert_eq!(stmt.get_status(StatementStatus::RePrepare), 0);
+            assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+            assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+        }
+        Ok(())
     }
 
     async fn write_rollback_witness(store: &Store) {

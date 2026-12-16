@@ -7,11 +7,24 @@
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP
   already has a default. It offers a compatible copy if OMP is missing or too old,
   guides you in Korean or English, and checks chat separately from the Discord panel.
+- On Windows, an OMP helper that outlives the startup check no longer causes a clean
+  OMP exit to be treated as a failed probe. Restart recovery waits through short probe retries.
 - Windows can restore a missing bridge when starting chat. Signed Setup preserves
   recognized folders blocking the `current` file and refuses unrelated data.
   Incomplete local releases now explain how to get the signed installer.
 - Managed Superkit updates accept translated top-level READMEs, including the Chinese
   README added in v0.7.6, after matching their contents to the pinned commit.
+- When several requests arrive in one batch, Cataly finds which one gets the final reply
+  without rereading the rest of the batch for each candidate.
+- Backups scan files for secret-shaped strings faster. Without custom patterns, the
+  hub no longer makes a text copy of binary files during the scan.
+- The hub replaces recurring notices and enforces the inbox limit without scanning
+  a week of finished messages. When full, the inbox retires older ordinary notices before
+  urgent ones. Owner messages remain protected.
+- With `owner_alerts = false`, urgent work alerts go to Cataly when it is configured,
+  even if stopped. Otherwise urgent alerts still reach the owner directly.
+- In threads handled by Cataly, check outputs and submission notes go to Cataly instead
+  of the thread. Checks that need the owner's decision keep their confirmation buttons.
 
 ## 0.2.23 (2026-12-16)
 
