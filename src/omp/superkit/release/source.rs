@@ -72,13 +72,29 @@ fn verify_script(root: &Path, name: &str, blob: &[u8]) -> Result<(), String> {
 }
 
 fn runtime_member(path: &str) -> bool {
-    // The release recipe names the two shipped READMEs explicitly, unlike npm's glob.
-    matches!(
-        path,
-        "package.json" | "index.ts" | "LICENSE" | "README.md" | "README.ko.md"
-    ) || ["src/", "agents/", "prompts/", "skills/"]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+    matches!(path, "package.json" | "index.ts" | "LICENSE" | "README.md")
+        || translated_readme(path)
+        || ["src/", "agents/", "prompts/", "skills/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+fn translated_readme(path: &str) -> bool {
+    let Some(tag) = path
+        .strip_prefix("README.")
+        .and_then(|name| name.strip_suffix(".md"))
+    else {
+        return false;
+    };
+    // Match a short language tag, not arbitrary text or nested paths.
+    let mut parts = tag.split('-');
+    tag.len() <= 32
+        && parts.next().is_some_and(|language| {
+            (2..=8).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 fn verify_tree<'a>(
@@ -196,6 +212,79 @@ fn generated_script(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::sys::fs::{create_atomic, ensure_private_dir};
+
+    #[test]
+    fn translated_readmes_must_match_pinned_top_level_blobs() {
+        let root = crate::sys::fs::tests::scratch("superkit-source-readmes");
+        let mut tree = Tree {
+            sha: "a".repeat(40),
+            truncated: false,
+            entries: Vec::new(),
+        };
+        for (name, contents) in [
+            ("package.json", r#"{"name":"omp-superkit"}"#),
+            ("index.ts", "export default 42;"),
+            ("LICENSE", "Licence notice"),
+            ("README.md", "# Superkit\n"),
+            ("README.ko.md", "# Korean\n"),
+            ("README.zh-CN.md", "# Simplified Chinese\n"),
+        ] {
+            create_atomic(&root.join(name), contents.as_bytes()).unwrap();
+            tree.entries.push(Entry {
+                path: name.into(),
+                mode: "100644".into(),
+                sha: blob_id(contents.as_bytes()),
+            });
+        }
+        assert!(verify_tree(&root, &tree.sha, &tree).is_ok());
+        assert!(runtime_member("README.sr-Latn-RS.md"));
+
+        let readme = root.join("README.zh-CN.md");
+        fs::write(&readme, b"# Changed\n").unwrap();
+        assert_eq!(
+            verify_tree(&root, &tree.sha, &tree).unwrap_err(),
+            "Superkit runtime member differs from its pinned commit: README.zh-CN.md"
+        );
+        fs::remove_file(&readme).unwrap();
+        assert_eq!(
+            verify_tree(&root, &tree.sha, &tree).unwrap_err(),
+            "Superkit ZIP is missing a tracked runtime member: README.zh-CN.md"
+        );
+        tree.entries.pop().unwrap();
+        create_atomic(&readme, b"# Unpinned\n").unwrap();
+        assert_eq!(
+            verify_tree(&root, &tree.sha, &tree).unwrap_err(),
+            "Superkit runtime member has no pinned source: README.zh-CN.md"
+        );
+        fs::remove_file(readme).unwrap();
+
+        ensure_private_dir(&root.join("sub")).unwrap();
+        ensure_private_dir(&root.join("README.en")).unwrap();
+        for name in [
+            "NOTES.md",
+            "README.en.txt",
+            "sub/README.md",
+            "README.en/sub.md",
+            "README..md",
+            "README.en--US.md",
+            "README.한글.md",
+        ] {
+            let path = root.join(name);
+            let contents = b"# Not a translated top-level README\n";
+            create_atomic(&path, contents).unwrap();
+            tree.entries.push(Entry {
+                path: name.into(),
+                mode: "100644".into(),
+                sha: blob_id(contents),
+            });
+            assert_eq!(
+                verify_tree(&root, &tree.sha, &tree).unwrap_err(),
+                format!("Superkit runtime member has no pinned source: {name}")
+            );
+            tree.entries.pop().unwrap();
+            fs::remove_file(path).unwrap();
+        }
+    }
 
     #[test]
     fn tracked_runtime_changes_and_unexpected_code_are_rejected() {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Managed Superkit updates accept translated top-level READMEs, including the Chinese
+  README added in v0.7.6, after matching their contents to the pinned commit.
+
 ## 0.2.23 (2026-12-16)
 
 - The tested OMP version in Cataly's health report advances to 19.6.1. The minimum
