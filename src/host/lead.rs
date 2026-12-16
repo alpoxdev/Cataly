@@ -796,7 +796,7 @@ impl<R: Runtime> Lead<R> {
         let mut probed = self.env.omp.report_changes();
         let mut config = self.env.config.clone();
         if let Some(rx) = self.notices.take() {
-            tokio::spawn(notice::serve(
+            crate::sys::spawn_detached(notice::serve(
                 rx,
                 notice::Env {
                     store: self.env.store.clone(),
@@ -1401,7 +1401,12 @@ impl<R: Runtime> Lead<R> {
         self.set_phase(Phase::Live, started.held.clone());
         self.touch();
         let identity = (started.session_id.clone(), PathBuf::from(&started.file));
-        tokio::spawn(Arc::clone(self).watch(handle, identity, events, session.states()));
+        crate::sys::spawn_detached(Arc::clone(self).watch(
+            handle,
+            identity,
+            events,
+            session.states(),
+        ));
         self.emit(
             Emit::new(EventKind::LeadStarted, Severity::Info, false, "lead")
                 .with("session", &started.session_id)

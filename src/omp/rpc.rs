@@ -356,7 +356,7 @@ impl Rpc {
             Ok(ready) => ready,
             Err(error) => {
                 // Keep draining even malformed output while the owning caller reaps its process.
-                tokio::spawn(async move {
+                crate::sys::spawn_detached(async move {
                     let _ = timeout(
                         Duration::from_secs(30),
                         tokio::io::copy(&mut frames.reader, &mut tokio::io::sink()),
@@ -415,7 +415,7 @@ impl Rpc {
 
     async fn failed_handshake(mut self, error: RpcError) -> RpcError {
         self.end_input().await;
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             let _ = timeout(Duration::from_secs(30), &mut self.reader).await;
         });
         error

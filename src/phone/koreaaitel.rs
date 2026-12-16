@@ -388,7 +388,7 @@ impl KoreaAiTel {
         let ws = self.listen(number).await?;
         let (events, _) = broadcast::channel(64);
         let (commands, rx) = mpsc::unbounded_channel();
-        tokio::spawn(pump(ws, events.clone(), rx));
+        crate::sys::spawn_detached(pump(ws, events.clone(), rx));
         Ok(Agent {
             api: self.base.clone(),
             events,

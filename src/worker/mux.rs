@@ -271,8 +271,8 @@ impl Mux {
         });
         let mux = Self { shared };
         let control = mux.attach(CONTROL);
-        tokio::spawn(writer(write, out_rx, Arc::clone(&mux.shared), timing.ping));
-        tokio::spawn(reader(read, Arc::clone(&mux.shared), timing.silent));
+        crate::sys::spawn_detached(writer(write, out_rx, Arc::clone(&mux.shared), timing.ping));
+        crate::sys::spawn_detached(reader(read, Arc::clone(&mux.shared), timing.silent));
         (mux, control, accept_rx)
     }
 
@@ -343,14 +343,14 @@ impl Mux {
         );
         // Each direction's end counts once; the second removes the channel.
         let ends = Arc::new(AtomicU8::new(0));
-        tokio::spawn(deliver(
+        crate::sys::spawn_detached(deliver(
             id,
             inbound_rx,
             far_write,
             (Arc::clone(&self.shared), unread),
             Arc::clone(&ends),
         ));
-        tokio::spawn(send(id, far_read, Arc::clone(&self.shared), credit, ends));
+        crate::sys::spawn_detached(send(id, far_read, Arc::clone(&self.shared), credit, ends));
         user
     }
 }

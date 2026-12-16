@@ -133,7 +133,7 @@ pub(crate) async fn serve(hub: Arc<Hub>, listener: Arc<Listener>) -> Result<(), 
         };
         log::debug("control connection", &[("pid", &peer.pid.unwrap_or(0))]);
         let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             connection(&hub, stream, peer.pid).await;
             drop(permit);
         });

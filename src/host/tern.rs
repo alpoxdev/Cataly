@@ -161,7 +161,7 @@ impl Tern {
         let links = Arc::clone(&self.links);
         let handle = handle.to_string();
         let mut events = port.events.subscribe();
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             loop {
                 match events.recv().await {
                     Ok((_, SessionEvent::Stopped { .. }))
@@ -814,7 +814,7 @@ impl Port {
             )
         };
         let port = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             tokio::time::sleep_until(due).await;
             let owner = port
                 .ownership
@@ -973,7 +973,7 @@ impl Port {
                     .is_some()
                 {
                     let port = Arc::clone(self);
-                    tokio::spawn(async move {
+                    crate::sys::spawn_detached(async move {
                         port.confirm_exit(EXIT_GRACE).await;
                         port.record_stop(
                             how.into(),
@@ -1110,7 +1110,7 @@ impl Port {
             return;
         }
         let port = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::sys::spawn_detached(async move {
             loop {
                 tokio::time::sleep(SETTLE_TICK).await;
                 {
