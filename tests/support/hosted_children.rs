@@ -124,15 +124,45 @@ fn resumed_lead_keeps_its_identity_and_hosted_policy() {
         "i": "Reading current transcript",
         "path": format!("history://{}", first.agent.as_ref().unwrap().id),
     });
-    let from = host.lead(&format!("CALL read {read}"));
+    let from = host.lead(&format!("CALL read {read}\nRETURN history-read-complete"));
     let transcript = host.result(from, "read", None);
     assert!(
         transcript.contains("History gate witness before resume"),
         "{transcript}"
     );
+    // The tool result arrives in a request, before OMP has finished the turn. An idle
+    // snapshot alone need not belong to this reply. Wait for its settlement and readback.
+    let mut after = 0;
+    let mut replied = false;
+    let quiet = host.hub.until(WAIT, || {
+        let page = host
+            .hub
+            .call("chat.events", json!({ "after": after }))
+            .unwrap();
+        assert_eq!(page["missed"], false, "{page}");
+        for entry in page["events"].as_array().unwrap() {
+            after = entry[0].as_u64().unwrap();
+            let event = &entry[1];
+            if event["kind"] == "message"
+                && event["role"] == "assistant"
+                && event["text"] == "history-read-complete"
+            {
+                replied = true;
+            } else if replied && event["kind"] == "quiet" {
+                return Some(after);
+            }
+        }
+        None
+    });
+    host.hub.until(WAIT, || {
+        let status = host.hub.json(&["chat", "status", "--json"]);
+        (status["session"]["last_event"].as_u64()? >= quiet).then_some(())
+    });
     host.settled();
-    assert!(host.hub.cli(&["chat", "stop"]).status.success());
-    assert!(host.hub.cli(&["chat", "start"]).status.success());
+    let stopped = host.hub.json(&["chat", "stop", "--json"]);
+    assert_eq!(stopped["phase"], "stopped", "{stopped}");
+    let started = host.hub.json(&["chat", "start", "--json"]);
+    assert_eq!(started["phase"], "live", "{started}");
     let from = host.lead("Policy after resume");
     let resumed = main_surface(&host, from);
     resumed.witness(Role::Lead, "after resume");
