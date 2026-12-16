@@ -1040,7 +1040,10 @@ attach files.
 On `submit`, Cataly runs the work session's proof in its working directory. For a command, set `argv` and
 optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`
 in seconds (default 30). An item such as `{"kind":"owner","text":"Check the exported image"}`
-waits for your decision. The thread card shows the results and masked excerpts. Successful proof
+waits for your decision. The thread card shows the results and masked excerpts. When Cataly takes
+the thread, including by category, only a check that needs your decision opens a card. It shows
+what you need to confirm and the other checks' names and marks. Cataly receives the outputs and
+submission note instead. Changing the thread back to `work` does not publish them later. Successful proof
 closes the work session without an objection period. Failed proof returns to the same session; on an owner
 check, only you can finish or send the work back. Closing still protects unsent work and messages.
 
