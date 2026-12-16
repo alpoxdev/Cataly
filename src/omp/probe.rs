@@ -280,6 +280,9 @@ async fn exchange(
     })
     .await
     .unwrap_or_else(|_| Err("the rpc exchange took longer than 20 s".into()));
+    #[cfg(windows)]
+    let (exit, step) = child.close_probe(CLOSE_WAIT, KILL_GRACE).await;
+    #[cfg(unix)]
     let (exit, step) = child.close(CLOSE_WAIT, KILL_GRACE).await;
     drop(rpc);
     result.and_then(|()| ended_well(exit, step))
@@ -444,6 +447,17 @@ mod tests {
         assert!(r.error.unwrap().contains("not found"));
         let r = probe(Some(Path::new("/nonexistent/omp")), None).await;
         assert!(r.version.is_none() && r.error.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_requires_a_clean_leader_exit() {
+        use command::Exit;
+        assert!(ended_well(Exit::Code(0), Step::Input).is_ok());
+        assert!(ended_well(Exit::Code(1), Step::Input).is_err());
+        assert!(ended_well(Exit::Code(0), Step::Kill).is_err());
+        assert!(ended_well(Exit::Code(1), Step::Kill).is_err());
+        assert!(ended_well(Exit::Unknown, Step::Kill).is_err());
     }
 
     /// A slow exit that TERM ended is no failed probe; a failed exit or one that needed KILL is.

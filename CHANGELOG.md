@@ -7,6 +7,8 @@
 - Windows Setup lets you choose your OMP connection and chat model, even when OMP
   already has a default. It offers a compatible copy if OMP is missing or too old,
   guides you in Korean or English, and checks chat separately from the Discord panel.
+- On Windows, an OMP helper that outlives the startup check no longer causes a clean
+  OMP exit to be treated as a failed probe. Restart recovery waits through short probe retries.
 - Windows can restore a missing bridge when starting chat. Signed Setup preserves
   recognized folders blocking the `current` file and refuses unrelated data.
   Incomplete local releases now explain how to get the signed installer.

@@ -465,6 +465,26 @@ impl Attached {
         KillHandle(Arc::downgrade(&self.job))
     }
 
+    /// The ephemeral RPC probe is testing the OMP process, not its helpers. The Windows
+    /// job wrapper waits for *all* descendants and can otherwise time out despite OMP
+    /// exiting cleanly. Record the leader's exit before terminating any leftover helpers,
+    /// and still require the whole job to be reaped. Other attached commands wait as usual.
+    #[cfg(windows)]
+    pub(crate) async fn close_probe(mut self, wait: Duration, grace: Duration) -> (Exit, Step) {
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        let exited = matches!(
+            timeout(wait, self.child.inner_mut().wait()).await,
+            Ok(Ok(_))
+        );
+        let (exit, step) = self.close(Duration::ZERO, grace).await;
+        if exited && exit != Exit::Unknown {
+            (exit, Step::Input)
+        } else {
+            (exit, step)
+        }
+    }
+
     /// Closes stdin (the child's signal to finish), waits up to `wait`, then terminates it.
     /// Unix uses TERM then KILL after `grace`; Windows kills the owned job and waits up to `grace`.
     /// The caller keeps reading stdout meanwhile, so a full pipe cannot block the exit.
