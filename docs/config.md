@@ -986,7 +986,7 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `model` | string | OMP's default | `provider/id` | Model of new work sessions. |
 | `cwd` | string | none | absolute path | Default working folder of new work sessions. |
 | `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
-| `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false`, alerts go to Cataly instead, even urgent ones. If no `[cataly]` section is configured, urgent alerts still reach you. Alerts use your `[hub] language`. |
+| `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false` and `[cataly]` configured, alerts go only to Cataly, even when stopped or set not to start (`autostart = false`). An urgent alert can wake a sleeping Cataly. If Cataly does not start, the alert stays queued and you get no direct notice. Without `[cataly]`, urgent alerts still reach you. Alerts use your `[hub] language`. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
 Cataly opens a session with the `cataly` tool's `work.open` op. The session starts from your own
@@ -1043,7 +1043,9 @@ in seconds (default 30). An item such as `{"kind":"owner","text":"Check the expo
 waits for your decision. The thread card shows the results and masked excerpts. When Cataly takes
 the thread, including by category, only a check that needs your decision opens a card. It shows
 what you need to confirm and the other checks' names and marks. Cataly receives the outputs and
-submission note instead. Changing the thread back to `work` does not publish them later. Successful proof
+submission note instead. If a category rule could apply but Discord cannot return the category
+and the hub has no cached answer, the same restrictions apply. A later lookup or switch to `work`
+does not publish details withheld at submission. Successful proof
 closes the work session without an objection period. Failed proof returns to the same session; on an owner
 check, only you can finish or send the work back. Closing still protects unsent work and messages.
 

@@ -131,6 +131,14 @@ impl ThreadStatus {
     }
 }
 
+/// A channel known to have no category follows the global policy. A failed lookup
+/// with no prior answer cannot establish that it is safe to publish proof details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Category {
+    Known(Option<Snowflake>),
+    Unresolved,
+}
+
 /// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
 pub(crate) trait Threads: Send + Sync {
     /// Posts `text` once (the seed makes the nonce) into a thread, with `files` attached to its
@@ -162,8 +170,8 @@ pub(crate) trait Threads: Send + Sync {
         alone: bool,
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>>;
     /// The Discord category of the channel a thread sits in (of the channel itself when `room` is
-    /// no thread), for `[cataly.categories]`. `None` when it is in none, or it was never read.
-    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Option<Snowflake>>;
+    /// no thread), for `[cataly.categories]`.
+    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category>;
 }
 
 pub(crate) struct NewThread {
@@ -2404,13 +2412,20 @@ impl<R: Runtime> Lanes<R> {
     /// The category is read only while a category sets `work_threads`; `None` (no Discord room)
     /// follows `[cataly]`.
     pub(crate) async fn cataly_takes(&self, room: Option<&str>) -> bool {
+        let category = match self.thread_category(room).await {
+            Category::Known(id) => id,
+            Category::Unresolved => None,
+        };
+        self.cfg().lead_takes_lane_threads(category)
+    }
+
+    async fn thread_category(&self, room: Option<&str>) -> Category {
         if let Some(room) = room
             && self.cfg().lane_threads_by_category()
         {
-            let category = self.env.threads.category(room).await;
-            return self.cfg().lead_takes_lane_threads(category);
+            return self.env.threads.category(room).await;
         }
-        self.cfg().lead_takes_lane_threads(None)
+        Category::Known(None)
     }
 
     /// A missing thread follows the global rule. A failed read must not advance the
@@ -3450,7 +3465,7 @@ mod tests {
             Box::pin(std::future::ready(answer))
         }
 
-        fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Snowflake>> {
+        fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, Category> {
             panic!("thread creation reads no category")
         }
     }

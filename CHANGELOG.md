@@ -25,6 +25,7 @@
   even if stopped. Otherwise urgent alerts still reach the owner directly.
 - In threads handled by Cataly, check outputs and submission notes go to Cataly instead
   of the thread. Checks that need the owner's decision keep their confirmation buttons.
+  An unresolved Discord category also hides details without removing the buttons.
 
 ## 0.2.23 (2026-12-16)
 

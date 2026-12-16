@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::checks::Outcome;
 use super::record::{Record, State};
-use super::{Lanes, evidence, git};
-use crate::config::Language;
+use super::{Category, Lanes, evidence, git};
+use crate::config::{Config, Language};
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::sys::now_ms;
@@ -223,7 +223,20 @@ fn failure(signal: &str, detail: &str) -> Outcome {
     }
 }
 
+/// A failed lookup must not authorize a full card via the global `work` default.
+fn quiet_proof(config: &Config, category: Category) -> bool {
+    match category {
+        Category::Known(id) => config.lead_takes_lane_threads(id),
+        Category::Unresolved => true,
+    }
+}
+
 impl<R: Runtime> Lanes<R> {
+    async fn proof_is_quiet(&self, rec: &Record) -> bool {
+        let category = self.thread_category(rec.discord_thread()).await;
+        quiet_proof(&self.cfg(), category)
+    }
+
     pub(super) async fn submit(
         &self,
         key: &str,
@@ -250,7 +263,7 @@ impl<R: Runtime> Lanes<R> {
                 .as_ref()
                 .is_some_and(|r| r.render == ProofRender::Result)
         });
-        let quiet = self.cataly_takes(rec.discord_thread()).await;
+        let quiet = self.proof_is_quiet(&rec).await;
         rec.submissions
             .push(Submission::new(rec.run_id.clone(), note, quiet));
         rec.state = State::Claimed;
@@ -369,7 +382,7 @@ impl<R: Runtime> Lanes<R> {
         if rec.submissions.last().is_none_or(|s| s.run != rec.run_id) {
             // Finish a submission that was pending when the hub was upgraded.
             let note = rec.claim.take().map_or_else(String::new, |c| c.evidence);
-            let quiet = self.cataly_takes(rec.discord_thread()).await;
+            let quiet = self.proof_is_quiet(&rec).await;
             rec.submissions
                 .push(Submission::new(rec.run_id.clone(), &note, quiet));
         }
@@ -398,7 +411,7 @@ impl<R: Runtime> Lanes<R> {
             };
             // Checks can run across a config reload. Capture the stricter policy before
             // recording the result, including results that will never need a card.
-            let quiet = rec.submission()?.quiet || self.cataly_takes(rec.discord_thread()).await;
+            let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
             let s = rec.submission()?;
             s.quiet = quiet;
             s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
@@ -434,7 +447,7 @@ impl<R: Runtime> Lanes<R> {
                 self.approvals.notify_one();
                 return Ok(());
             }
-            let quiet = rec.submission()?.quiet || self.cataly_takes(rec.discord_thread()).await;
+            let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
             let pending = rec.submission()?;
             pending.results.extend(unsent);
             pending.phase = Phase::Return;
@@ -565,31 +578,35 @@ impl<R: Runtime> Lanes<R> {
         let mut cards = Vec::new();
         let language = self.cfg().hub.language;
         for row in self.proof_candidates().await {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
+            let Ok(mut rec) = serde_json::from_str::<Record>(&row.record) else {
                 continue;
             };
             if !rec.needs_proof_card() {
                 continue;
             }
-            let rec = if rec
+            let mut unresolved = false;
+            if rec
                 .submissions
                 .iter()
                 .any(|s| !s.quiet && rec.shows_card(s))
-                && self.cataly_takes(rec.discord_thread()).await
             {
-                match self.protect_proofs(&rec.key).await {
-                    Ok(protected) => protected,
-                    Err(why) => {
-                        crate::log::warn(
-                            "could not protect proof",
-                            &[("lane", &rec.key), ("error", &why)],
-                        );
-                        continue;
+                match self.thread_category(rec.discord_thread()).await {
+                    Category::Unresolved => unresolved = true,
+                    Category::Known(id) if self.cfg().lead_takes_lane_threads(id) => {
+                        rec = match self.protect_proofs(&rec.key).await {
+                            Ok(protected) => protected,
+                            Err(why) => {
+                                crate::log::warn(
+                                    "could not protect proof",
+                                    &[("lane", &rec.key), ("error", &why)],
+                                );
+                                continue;
+                            }
+                        };
                     }
+                    Category::Known(_) => {}
                 }
-            } else {
-                rec
-            };
+            }
             for s in &rec.submissions {
                 if !rec.shows_card(s) {
                     continue;
@@ -608,13 +625,19 @@ impl<R: Runtime> Lanes<R> {
                 } else {
                     ProofStatus::Progress
                 };
+                // A cold cache must not permanently reclassify earlier work. Keep
+                // review buttons usable, but defer final public posts until resolved.
+                if unresolved && !s.quiet && !matches!(status, ProofStatus::Review) {
+                    continue;
+                }
+                let quiet = s.quiet || unresolved;
                 cards.push(ProofCard {
                     key: rec.key.clone(),
                     run: s.run.clone(),
                     id: s.id.clone(),
                     thread: rec.thread.clone(),
-                    body: s.body_in(language, s.quiet),
-                    quiet: s.quiet,
+                    body: s.body_in(language, quiet),
+                    quiet,
                     status,
                     created_at_ms: s.created_at_ms,
                     attempt_room: s.attempt_room.clone(),
@@ -712,6 +735,39 @@ impl<R: Runtime> Lanes<R> {
 mod tests {
     use super::*;
     use crate::lanes::record::{OpenInput, validate};
+    use crate::relay::discord::Snowflake;
+
+    #[test]
+    fn proof_requires_a_known_category_before_showing_details() {
+        let lookups = [
+            Category::Unresolved,
+            Category::Known(None),
+            Category::Known(Snowflake::parse("7")),
+            Category::Known(Snowflake::parse("8")),
+        ];
+        // Global, category 7, expected quiet for unknown, absent, matching and other.
+        let cases = [
+            ("work", "work", [true, false, false, false]),
+            ("work", "cataly", [true, false, true, false]),
+            ("cataly", "work", [true, true, false, true]),
+            ("cataly", "cataly", [true, true, true, true]),
+        ];
+        for (global, local, expected) in cases.into_iter().chain(cases.into_iter().rev()) {
+            let config = crate::config::parse(&format!(
+                "[cataly]\nmodel = 'a/b'\nwork_threads = '{global}'\n\
+                 [cataly.categories.7]\nwork_threads = '{local}'\n"
+            ))
+            .unwrap();
+            let rows = lookups.into_iter().zip(expected);
+            for (category, quiet) in rows.clone().chain(rows.rev()) {
+                assert_eq!(
+                    quiet_proof(&config, category),
+                    quiet,
+                    "{global} {local} {category:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn proof_visibility_across_mode_changes_and_recovery() {
