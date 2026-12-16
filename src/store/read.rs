@@ -4,12 +4,24 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{DeliveryAttempt, EventRecord, JobRow, RunRecord};
 
+#[cfg(test)]
+mod delivery_tests;
+
 pub(crate) const JOB_COLUMNS: &str =
     "name, kind, trigger, held, consumed, needs_ack, next_due_ms, skipped, created_ms";
 pub(crate) const RUN_COLUMNS: &str = "id, job, dry, scheduled_ms, started_ms, pid, ended_ms, exit_code, signal, \
      timed_out, state, outcome, stdout_path, stderr_path, bytes, output_hash, kept";
 const EVENT_COLUMNS: &str =
     "id, at_ms, job, subject, kind, severity, text, body, body_path, urgent, dry, fields";
+
+// The states are disjoint. Merge the two ordered partial indexes with one page limit,
+// rather than walking past every settled destination in the primary key.
+const WAITING_DELIVERIES: &str = "SELECT event_id, destination, 0 AS uncertain, retry_done, attempted_ms \
+     FROM event_deliveries WHERE state = 'waiting' \
+     UNION ALL \
+     SELECT event_id, destination, 1, retry_done, attempted_ms \
+     FROM event_deliveries WHERE state = 'uncertain' AND retry_done = 0 \
+     ORDER BY event_id, destination LIMIT ?1";
 
 /// A pooled read-only connection with the store's queries.
 pub(crate) struct Reads(pub(crate) Connection);
@@ -213,11 +225,7 @@ impl Reads {
 
     /// New destinations and uncertain destinations whose one retry decision is still open.
     pub(crate) fn waiting_deliveries(&self, limit: u32) -> rusqlite::Result<Vec<DeliveryAttempt>> {
-        let mut stmt = self.0.prepare_cached(
-            "SELECT event_id, destination, state = 'uncertain', retry_done, attempted_ms \
-             FROM event_deliveries WHERE state = 'waiting' OR (state = 'uncertain' AND retry_done = 0) \
-             ORDER BY event_id LIMIT ?1",
-        )?;
+        let mut stmt = self.0.prepare_cached(WAITING_DELIVERIES)?;
         stmt.query_map([limit], |r| {
             Ok(DeliveryAttempt {
                 event_id: r.get(0)?,
