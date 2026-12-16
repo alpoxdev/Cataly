@@ -219,12 +219,15 @@ fn reply_to_prompt(
     if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
         drop(input.take());
         None
-    } else if line.starts_with("\x1eP Install OMP?") {
+    } else if line.starts_with("\x1eP Install OMP?") || line.starts_with("\x1eP Repair OMP?") {
         Some(if tools { "yes" } else { "skip" })
-    } else if line.starts_with("\x1eP Other chat models:")
-        || line.starts_with("\x1eP Chat sign-in:")
-        || line.starts_with("\x1eP Codex CLI required:")
-    {
+    } else if line.starts_with("\x1eP OMP chat:") {
+        Some(if tools { "skip" } else { "provider:fake" })
+    } else if line.starts_with("\x1eP Current chat:") {
+        Some("keep")
+    } else if line.starts_with("\x1eP Start chat?") {
+        Some("start")
+    } else if line.starts_with("\x1eP Codex CLI required:") {
         Some("skip")
     } else if line.starts_with("\x1eP Codex sign-in:") {
         Some("")
@@ -247,7 +250,7 @@ fn reply_to_prompt(
     {
         Some("")
     } else if line.starts_with("\x1eP Chat model:") {
-        Some("1")
+        Some("fake/primary")
     } else if line.starts_with("\x1eP Apply these changes?") {
         Some(if apply { "yes" } else { "no" })
     } else {
@@ -744,17 +747,29 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     let agent = hub.root.join("home/.omp/agent");
     std::fs::write(
         agent.join("models.yml"),
-        models_yml(model.port, &["primary"]),
+        models_yml(model.port, &["primary", "alternate"]),
     )
     .unwrap();
-    std::fs::write(agent.join("config.yml"), "startup:\n  setupWizard: false\n").unwrap();
+    // An existing OMP default must not silently bypass the account and model pickers.
+    std::fs::write(
+        agent.join("config.yml"),
+        "startup:\n  setupWizard: false\nmodelRoles:\n  default: fake/alternate\n",
+    )
+    .unwrap();
     let dir = hub.root.join("local/omp");
     std::fs::create_dir(&dir).unwrap();
     let exe = dir.join("omp.exe");
     std::fs::copy(installed_omp(), &exe).unwrap();
+    let bridge = agent.join("extensions/cataly.ts");
+    let expected = std::fs::read(&bridge).unwrap();
+    std::fs::remove_file(&bridge).unwrap();
     let lines = run_wizard(&hub, &runtime, WizardAction::Apply(""));
+    assert_eq!(std::fs::read(&bridge).unwrap(), expected);
     assert!(!lines.iter().any(|s| s.starts_with("\x1eP Install OMP?")));
-    assert!(lines.iter().any(|s| s == "1. fake/primary"), "{lines:?}");
+    assert!(
+        lines.iter().any(|s| s == "\x1eP OMP chat: fake/alternate"),
+        "{lines:?}"
+    );
     assert!(lines.iter().any(|s| s == "\x1eM fake/primary"), "{lines:?}");
     assert!(
         lines.iter().any(|s| s.starts_with("\x1eP Chat model:")),
@@ -833,6 +848,136 @@ fn a_crash_between_activation_and_extension_publication_repairs_from_the_signed_
     let version: Value = serde_json::from_slice(&report.stdout).unwrap();
     assert_eq!(version["version"], V1);
     assert_eq!(version["target"], "windows-x64");
+}
+
+#[test]
+fn windows_install_preserves_an_empty_current_folder_only_after_verification() {
+    let i = Install::new();
+    let current = i.root().join("current");
+    std::fs::create_dir_all(&current).unwrap();
+    let unrelated = i.root().join("my-files");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    let refused = i.install().output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(!i.root().join("cataly-install").exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+    assert!(current.is_dir());
+    std::fs::remove_file(unrelated).unwrap();
+
+    let asset = i.signed.join(format!("cataly-{V1}.ts"));
+    std::fs::write(&asset, b"tampered").unwrap();
+    let refused = i.install().output().unwrap();
+    assert!(
+        text(&refused).contains("does not match"),
+        "{}",
+        text(&refused)
+    );
+    assert!(current.is_dir());
+    assert!(!i.bridge().exists());
+    std::fs::write(asset, &i.extension).unwrap();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    assert_eq!(std::fs::read(current).unwrap(), V1.as_bytes());
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+    let saved = saved_current(&i);
+    assert!(std::fs::read_dir(saved).unwrap().next().is_none());
+}
+
+fn saved_current(i: &Install) -> PathBuf {
+    std::fs::read_dir(i.dir.join("local"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Cataly-current-backup-")
+        })
+        .unwrap()
+}
+
+#[test]
+fn same_release_repairs_current_and_the_missing_bridge_without_resetting_owner_data() {
+    let i = Install::new();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    let data = i.dir.join("local/CatalyData");
+    std::fs::create_dir_all(data.join("secrets")).unwrap();
+    std::fs::write(data.join("config.toml"), b"# my config").unwrap();
+    std::fs::write(data.join("secrets/token"), b"my token").unwrap();
+    let current = i.root().join("current");
+    std::fs::remove_file(&current).unwrap();
+    std::fs::remove_file(i.bridge()).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    let version = i.root().join("versions").join(V1);
+    std::fs::copy(version.join("cataly.exe"), current.join("cataly.exe")).unwrap();
+    std::fs::write(current.join("cataly.ts"), b"mine").unwrap();
+    let refused = i.install().output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(text(&refused).contains("move only"));
+    assert_eq!(std::fs::read(current.join("cataly.ts")).unwrap(), b"mine");
+    assert!(!i.bridge().exists());
+
+    std::fs::write(current.join("cataly.ts"), &i.extension).unwrap();
+    let repaired = i.install().output().unwrap();
+    assert!(repaired.status.success(), "{}", text(&repaired));
+    assert_eq!(std::fs::read(&current).unwrap(), V1.as_bytes());
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+    let saved = saved_current(&i);
+    assert!(saved.join("cataly.exe").is_file());
+    assert_eq!(std::fs::read(saved.join("cataly.ts")).unwrap(), i.extension);
+    assert_eq!(
+        std::fs::read(data.join("config.toml")).unwrap(),
+        b"# my config"
+    );
+    assert_eq!(
+        std::fs::read(data.join("secrets/token")).unwrap(),
+        b"my token"
+    );
+
+    // With a healthy pointer the wizard instead runs the same signed release via -Update.
+    std::fs::remove_file(i.bridge()).unwrap();
+    let updated = Install::command_in(&i.dir, Path::new(BIN))
+        .args(["update", "--from"])
+        .arg(&i.signed)
+        .output()
+        .unwrap();
+    assert!(updated.status.success(), "{}", text(&updated));
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+}
+
+#[test]
+fn windows_install_does_not_move_an_unrelated_current_folder_or_junction() {
+    let i = Install::new();
+    let installed = i.install().output().unwrap();
+    assert!(installed.status.success(), "{}", text(&installed));
+    let current = i.root().join("current");
+    std::fs::remove_file(&current).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    let owner_file = current.join("notes");
+    std::fs::write(&owner_file, b"keep").unwrap();
+    let refused = i.install().output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(text(&refused).contains("move only"));
+    assert_eq!(std::fs::read(owner_file).unwrap(), b"keep");
+
+    let target = i.dir.join("empty");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::rename(&current, i.dir.join("saved")).unwrap();
+    let junction = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J", "current"])
+        .arg(&target)
+        .current_dir(i.root())
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let refused = i.install().output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert!(text(&refused).contains("reparse"), "{}", text(&refused));
+    assert!(std::fs::read_link(&current).is_ok());
+    assert!(std::fs::read_dir(target).unwrap().next().is_none());
+    assert_eq!(std::fs::read(i.bridge()).unwrap(), i.extension);
+    std::fs::remove_dir(current).unwrap();
 }
 
 #[test]

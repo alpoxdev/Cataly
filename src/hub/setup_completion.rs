@@ -61,8 +61,12 @@ impl Completion {
         if recorded.is_empty() {
             let kind = EventKind::SetupCompleted;
             let notice = match (config.hub.language, config.lead.is_some()) {
-                (Language::Korean, true) => "설정 완료, 여기에 말하면 됩니다",
-                (Language::English, true) => "Setup complete. You can talk to me here.",
+                (Language::Korean, true) => {
+                    "Discord 연결 완료. 채팅이 준비되면 이 방에서 대화하세요."
+                }
+                (Language::English, true) => {
+                    "Discord connected. When chat is ready, send messages here."
+                }
                 (Language::Korean, false) => {
                     "Discord 연결 완료. 대화 모델이 없어 메시지는 대기합니다. OMP에서 로그인하고 기본 모델을 선택한 뒤 Cataly 설정을 다시 실행하세요."
                 }

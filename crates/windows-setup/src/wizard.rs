@@ -7,38 +7,50 @@ use winsafe::{self as win, co, gui, prelude::*};
 
 use super::onboarding::{Completion, Event, Guide, Session, installed_version};
 use super::{ARGUMENTS, FIXTURE, Installation, TITLE, install};
+use crate::choices::{Menu, chat_menu};
+
+static KOREAN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    matches!(
+        win::HKEY::CURRENT_USER.RegGetValue(
+            Some(r"Control Panel\International"),
+            Some("LocaleName"),
+            co::RRF::RT_REG_SZ,
+        ),
+        Ok(win::RegistryValue::Sz(name)) if name.starts_with("ko-")
+    )
+});
+
+fn tr<'a>(en: &'a str, ko: &'a str) -> &'a str {
+    if *KOREAN { ko } else { en }
+}
 
 const TIMER: usize = 1;
-const WIDTH: i32 = 578;
-const HEIGHT: i32 = 480;
-const FOOTER: i32 = 425;
+const WIDTH: i32 = 620;
+const HEIGHT: i32 = 514;
+const FOOTER: i32 = 459;
 const LOG_LIMIT: usize = 16 * 1024;
-const OMP_OPTIONS: [(&str, &str); 2] = [
-    ("Set up OMP for chat", "yes"),
-    ("Continue without chat", "skip"),
-];
-const ACCOUNT_OPTIONS: [(&str, &str); 2] = [
-    ("Sign in with ChatGPT", "login"),
-    ("Continue without signing in", "skip"),
-];
-const VOICE_OPTIONS: [(&str, &str); 5] = [
-    ("Keep current setting (off if new)", ""),
-    ("Codex subscription", "Codex"),
-    ("OpenAI API", "OpenAI"),
-    ("Gemini API", "Gemini"),
-    ("Off", "Off"),
-];
-const JOIN_OPTIONS: [(&str, &str); 3] = [
-    ("Keep current setting (manual if new)", ""),
-    ("Automatically join me for conversation", "on"),
-    ("Manual only: /voice start", "off"),
-];
 const HIDDEN: co::WS = co::WS::CHILD;
-const WELCOME: &str = "Set up Cataly and connect Discord in a few steps.\r\n\
-    No administrator access or terminal commands are needed.";
-const NEXT_STEPS: &str = "1.  Check for OMP and sign in for chat.\r\n\r\n\
-    2.  Connect Discord and choose how to use voice.\r\n\r\n\
-    3.  Check the connection and open your Discord panel.";
+
+fn welcome() -> &'static str {
+    tr(
+        "Connect your AI to a Discord server you manage.\r\nNo administrator access or commands needed.",
+        "내 AI와 대화할 Discord 서버를 준비하세요. 서버를 관리할 수 있어야 해요.\r\nPC 관리자 권한이나 명령어는 필요 없어요.",
+    )
+}
+
+fn next_steps() -> &'static str {
+    tr(
+        "1.  Choose an AI account. You can reuse your OMP sign-in.\r\n\r\n2.  Create or connect a Discord bot. We’ll show you where to click.\r\n\r\n3.  Save your choices and check whether chat is ready.",
+        "1.  AI 계정을 골라요. OMP에 연결한 구독을 그대로 쓸 수 있어요.\r\n\r\n2.  Discord 봇을 만들거나 연결해요. 누를 곳을 알려 드릴게요.\r\n\r\n3.  설정을 저장하고 채팅할 준비가 됐는지 확인해요.",
+    )
+}
+
+fn options(values: &[(&str, &str, &str)]) -> Menu {
+    values
+        .iter()
+        .map(|&(en, ko, value)| (tr(en, ko).into(), value.into()))
+        .collect()
+}
 
 fn newer_setup(installed: &str, arguments: &str) -> bool {
     fn version(value: &str) -> Option<[u32; 3]> {
@@ -103,6 +115,8 @@ struct Wizard {
     activity: gui::Edit,
     question: gui::Label,
     choices: gui::ComboBox,
+    models: Vec<String>,
+    menu: Menu,
     plain: gui::Edit,
     secret: gui::Edit,
     sign_in: gui::CheckBox,
@@ -127,8 +141,8 @@ impl Wizard {
         let action = gui::Button::new(
             window,
             gui::ButtonOpts {
-                text: "&Install",
-                position: gui::dpi(390, FOOTER),
+                text: tr("&Install", "설치"),
+                position: gui::dpi(WIDTH - 188, FOOTER),
                 width: gui::dpi_x(164),
                 height: gui::dpi_y(32),
                 control_style: co::BS::DEFPUSHBUTTON,
@@ -139,9 +153,15 @@ impl Wizard {
         );
         Self {
             action,
-            step: label(window, "Step 1 of 3  •  Install", 83, 24, true),
-            status: label(window, WELCOME, 111, 46, true),
-            next_steps: label(window, NEXT_STEPS, 190, 112, true),
+            step: label(
+                window,
+                tr("Step 1 of 3  •  Install", "1 / 3  •  설치"),
+                83,
+                24,
+                true,
+            ),
+            status: label(window, welcome(), 111, 48, true),
+            next_steps: label(window, next_steps(), 180, 152, true),
             details: label(window, "Setup details", 206, 18, false),
             activity: gui::Edit::new(
                 window,
@@ -154,13 +174,15 @@ impl Wizard {
                     ..Default::default()
                 },
             ),
-            question: label(window, "", 330, 38, false),
+            question: label(window, "", 332, 59, false),
+            menu: Menu::new(),
+            models: Vec::new(),
             choices: gui::ComboBox::new(
                 window,
                 gui::ComboBoxOpts {
-                    position: gui::dpi(24, 370),
+                    position: gui::dpi(24, 395),
                     width: gui::dpi_x(WIDTH - 48),
-                    control_style: co::CBS::DROPDOWN | co::CBS::AUTOHSCROLL,
+                    control_style: co::CBS::DROPDOWNLIST,
                     window_style: HIDDEN | co::WS::TABSTOP | co::WS::VSCROLL,
                     ..Default::default()
                 },
@@ -170,7 +192,10 @@ impl Wizard {
             sign_in: gui::CheckBox::new(
                 window,
                 gui::CheckBoxOpts {
-                    text: "Start Cataly when I sign in to Windows",
+                    text: tr(
+                        "Start Cataly when I sign in to Windows",
+                        "Windows에 로그인할 때 Cataly 자동 실행",
+                    ),
                     position: gui::dpi(24, 365),
                     size: gui::dpi(480, 28),
                     window_style: HIDDEN | co::WS::TABSTOP,
@@ -179,7 +204,7 @@ impl Wizard {
             ),
             link: button(window, "", 24, 162, 198, false),
             update: button(window, "&Install / Update", 24, FOOTER, 176, false),
-            close: button(window, "Cancel", 258, FOOTER, 124, true),
+            close: button(window, tr("Cancel", "취소"), WIDTH - 320, FOOTER, 124, true),
             stage: Stage::Install,
             installer: None,
             installed: None,
@@ -205,8 +230,10 @@ impl Wizard {
         if !FIXTURE && let Some(version) = installed_version() {
             self.installed = Some(Ok(String::new()));
             if ARGUMENTS.is_some_and(|args| newer_setup(&version, args)) {
-                self.status.hwnd().SetWindowText("Update Cataly, then review chat and voice. Your existing settings and sign-ins are kept.")?;
-                self.action.hwnd().SetWindowText("&Update")?;
+                self.status.hwnd().SetWindowText(tr("Update Cataly, then review chat and voice. Your existing settings and sign-ins are kept.", "먼저 Cataly를 업데이트해요. 기존 설정과 로그인은 유지돼요."))?;
+                self.action
+                    .hwnd()
+                    .SetWindowText(tr("&Update", "업데이트"))?;
             } else {
                 self.screen(Stage::Connect)?;
             }
@@ -217,101 +244,165 @@ impl Wizard {
         Ok(())
     }
 
-    fn screen(&mut self, stage: Stage) -> win::AnyResult<()> {
-        let (step, status, action, close) = match stage {
-            Stage::Install => ("Install", WELCOME, "&Install", "Cancel"),
+    fn labels(&self, stage: Stage) -> (&'static str, &'static str, &'static str, &'static str) {
+        match stage {
+            Stage::Install => (
+                "Install",
+                welcome(),
+                tr("&Install", "설치"),
+                tr("Cancel", "취소"),
+            ),
             Stage::Installing => (
                 "Install",
-                "Verifying the signed release and installing Cataly. Please wait.",
+                tr(
+                    "Checking the signed release and installing Cataly. Please wait.",
+                    "설치 파일이 안전한지 확인하고 Cataly를 설치하고 있어요.",
+                ),
                 "&Install",
                 "",
             ),
             Stage::InstallFailed => (
                 "Install",
-                "Cataly could not be installed. Review the details below, then try again.",
-                "&Retry",
-                "Close",
+                tr(
+                    "Installation stopped. Check the reason below. Keep your CatalyData folder.",
+                    "설치가 멈췄어요. 아래 이유를 확인하세요. 설정이 든 CatalyData 폴더는 지우지 마세요.",
+                ),
+                tr("&Retry", "다시 시도"),
+                tr("Close", "닫기"),
             ),
             Stage::Connect => (
                 "Connect",
-                "Set up chat and voice or review your settings. Codex voice requires a separate Codex CLI installation.",
-                "&Connect Discord",
-                "Skip for now",
+                tr(
+                    "Cataly is installed. Choose Connect Discord to set up chat. Voice is optional.",
+                    "설치됐어요. ‘Discord 연결’을 누르면 AI 계정부터 고를 수 있어요. 음성 통화는 선택 사항이에요.",
+                ),
+                tr("&Connect Discord", "Discord 연결"),
+                tr("Skip for now", "나중에"),
             ),
             Stage::Connecting | Stage::Choice | Stage::PlainPrompt | Stage::Acknowledge => (
                 "Connect",
-                "Follow the steps below. Keep Setup open while signing in or downloading a program.",
-                "&Continue",
-                "Stop Setup",
+                tr(
+                    "Keep this window open while we connect your account and Discord.",
+                    "계정과 Discord를 연결하는 동안 이 창을 열어 두세요.",
+                ),
+                tr("&Continue", "다음"),
+                tr("Stop Setup", "설정 중단"),
             ),
             Stage::CodexRequired => (
                 "Connect",
-                "Codex voice needs the official Codex CLI. Setup will not install or update it.",
-                "&Check again",
-                "Stop Setup",
+                tr(
+                    "For voice, install Codex CLI separately or skip this step for text chat.",
+                    "음성 통화는 Codex CLI를 따로 설치해야 해요. 글로만 대화하려면 건너뛰세요.",
+                ),
+                tr("&Check again", "다시 확인"),
+                tr("Stop Setup", "설정 중단"),
             ),
             Stage::SecretPrompt => (
                 "Connect",
-                "Open the Discord Developer Portal. Create or choose your application, then open Bot to get its token.",
-                "&Continue",
-                "Stop Setup",
+                tr(
+                    "Open the portal below. Choose New Application → Create (or an existing app), then Bot → Reset Token → Copy.",
+                    "아래 버튼을 눌러 New Application → Create로 앱을 만들거나 기존 앱을 선택하세요. Bot → Reset Token → Copy 순서로 누르세요.",
+                ),
+                tr("&Continue", "다음"),
+                tr("Stop Setup", "설정 중단"),
             ),
             Stage::Apply => (
                 "Connect",
-                "Review the settings below before saving them.",
-                "&Apply",
-                "Stop Setup",
+                tr(
+                    "Review your choices. Saving starts Cataly in the background. Chat uses the selected account.",
+                    "아래 내용을 확인하세요. 저장하면 Cataly가 실행돼요. 채팅은 선택한 계정의 사용량을 써요.",
+                ),
+                tr("&Apply", "저장하고 시작"),
+                tr("Stop Setup", "설정 중단"),
             ),
             Stage::ConnectFailed => (
                 "Connect",
-                "Discord setup did not finish. Cataly remains installed. Review the details below, then try again.",
-                "&Retry",
-                "Close",
+                tr(
+                    "Setup stopped. Cataly is still installed. Check the reason below, then retry.",
+                    "연결이 멈췄어요. Cataly는 설치된 상태예요. 아래 이유를 확인한 뒤 다시 시도하세요.",
+                ),
+                tr("&Retry", "다시 시도"),
+                tr("Close", "닫기"),
             ),
             Stage::Unconfirmed => (
                 "Connect",
-                "Cataly started, but Discord setup needs attention. Review the details below before retrying.",
-                "&Retry",
-                "Close",
+                tr(
+                    "Cataly started but we could not confirm the Discord panel. Check the details below.",
+                    "Cataly는 실행됐지만 Discord 상황판을 확인하지 못했어요. 아래 내용을 확인하세요.",
+                ),
+                tr("&Retry", "다시 시도"),
+                tr("Close", "닫기"),
             ),
-            Stage::Finish => (
-                "Finish",
-                "Cataly is installed and its control panel is ready. Open the panel in Discord to get started.",
-                "&Finish",
-                "",
-            ),
+            Stage::Finish => ("Finish", self.result_text(), tr("&Finish", "마침"), ""),
             Stage::Stopping => (
                 "Connect",
-                "Waiting for Discord setup to stop. Cataly remains installed and saved changes are kept.",
+                tr(
+                    "Stopping setup. Saved changes are kept.",
+                    "설정을 중단하고 있어요. 저장한 내용은 유지돼요.",
+                ),
                 "",
                 "",
             ),
-        };
+        }
+    }
+
+    fn result_text(&self) -> &'static str {
+        if self.notice.lines().any(|s| s.starts_with("Chat ready:")) {
+            tr(
+                "Chat is ready. Send a message in your home channel (usually #cataly). The panel is for status only.",
+                "채팅할 준비가 됐어요. 대화방(보통 #cataly)에 말을 걸어 보세요. 상황판은 상태를 보는 곳이에요.",
+            )
+        } else if self
+            .notice
+            .lines()
+            .any(|s| s.starts_with("Chat unavailable:"))
+        {
+            tr(
+                "Discord panel connected. Chat is off. Reopen Setup to turn it on.",
+                "Discord 상황판만 연결됐어요. 채팅을 켜려면 설치 프로그램을 다시 열어 주세요.",
+            )
+        } else {
+            tr(
+                "Discord panel connected. Chat is not confirmed yet. Check the details below.",
+                "Discord 상황판은 연결됐지만 아직 채팅 준비를 확인하지 못했어요. 아래 내용을 확인하세요.",
+            )
+        }
+    }
+
+    fn screen(&mut self, stage: Stage) -> win::AnyResult<()> {
+        let (step, status, action, close) = self.labels(stage);
         let number = match step {
             "Install" => 1,
             "Finish" => 3,
             _ => 2,
         };
         self.stage = stage;
-        self.step
-            .hwnd()
-            .SetWindowText(&format!("Step {number} of 3  •  {step}"))?;
+        let title = match number {
+            1 => "설치",
+            3 => "연결 결과",
+            _ => "계정과 Discord 연결",
+        };
+        self.step.hwnd().SetWindowText(&if *KOREAN {
+            format!("{number} / 3  •  {title}")
+        } else {
+            format!("Step {number} of 3  •  {step}")
+        })?;
         self.status.hwnd().SetWindowText(status)?;
         self.action.hwnd().SetWindowText(action)?;
         self.close.hwnd().SetWindowText(close)?;
         self.details
             .hwnd()
             .SetWindowText(if stage == Stage::Finish {
-                "Things to check"
+                tr("Connection details", "연결 결과")
             } else {
-                "Setup details"
+                tr("Setup details", "진행 상황")
             })?;
         self.update
             .hwnd()
             .SetWindowText(if stage == Stage::CodexRequired {
-                "&Skip voice changes"
+                tr("&Skip voice changes", "음성 설정 건너뛰기")
             } else {
-                "&Install / Update"
+                tr("&Install / Update", "설치 복구 / 업데이트")
             })?;
         self.refresh_controls(!action.is_empty(), !close.is_empty());
         self.update_link()
@@ -369,15 +460,15 @@ impl Wizard {
 
     fn update_link(&self) -> win::AnyResult<()> {
         let label = if self.stage == Stage::Finish {
-            "Open Discord Panel"
+            tr("Open Discord Panel", "Discord 상황판 열기")
         } else if self.stage == Stage::CodexRequired {
-            "Codex installation guide"
+            tr("Codex installation guide", "Codex 설치 방법")
         } else if self.stage == Stage::Stopping {
             ""
         } else {
             match &self.guide {
-                Some(Guide::Portal) => "Discord Developer Portal",
-                Some(Guide::Invite(_)) => "Invite bot",
+                Some(Guide::Portal) => tr("Discord Developer Portal", "Discord 봇 만들기"),
+                Some(Guide::Invite(_)) => tr("Invite bot", "내 서버에 봇 초대"),
                 None => "",
             }
         };
@@ -405,16 +496,22 @@ impl Wizard {
             Stage::Install | Stage::InstallFailed => self.begin_install()?,
             Stage::Connect | Stage::ConnectFailed | Stage::Unconfirmed => self.connect()?,
             Stage::Choice => {
-                let answer = self.choices.hwnd().GetWindowText()?;
+                let Some((_, value)) = self
+                    .choices
+                    .items()
+                    .selected_index()
+                    .and_then(|i| self.menu.get(i as usize))
+                else {
+                    self.question.hwnd().SetWindowText(tr(
+                        "Choose an option from the list first.",
+                        "아래 목록을 눌러 하나를 골라 주세요.",
+                    ))?;
+                    return Ok(false);
+                };
+                let answer = value.clone();
                 self.choices.items().delete_all();
-                let reply = VOICE_OPTIONS
-                    .iter()
-                    .chain(&JOIN_OPTIONS)
-                    .chain(&OMP_OPTIONS)
-                    .chain(&ACCOUNT_OPTIONS)
-                    .chain(&[("Panel only (no chat)", "")])
-                    .find_map(|&(label, value)| (answer == label).then_some(value));
-                self.send_answer(reply.map_or(answer, str::to_string))?;
+                self.menu.clear();
+                self.send_answer(answer)?;
             }
             Stage::PlainPrompt | Stage::SecretPrompt => self.answer()?,
             Stage::Apply => self.send_answer("y".into())?,
@@ -462,6 +559,8 @@ impl Wizard {
 
     fn connect(&mut self) -> win::AnyResult<()> {
         self.choices.items().delete_all();
+        self.menu.clear();
+        self.models.clear();
         self.guide = None;
         self.completion = None;
         self.fault = None;
@@ -512,89 +611,272 @@ impl Wizard {
         Ok(())
     }
 
+    fn choice(&mut self, question: &str, hint: &str, select: Option<u32>) -> win::AnyResult<()> {
+        for (label, _) in &self.menu {
+            self.choices.items().add(&[label.as_str()])?;
+        }
+        self.choices.items().select(select);
+        self.models.clear();
+        self.display_prompt(Stage::Choice, question, Some(hint))
+    }
+
+    fn omp_prompt(&mut self, text: &str) -> win::AnyResult<()> {
+        self.append_log(text);
+        self.menu = options(&[
+            ("Set up OMP for chat", "채팅에 쓸 OMP 준비하기", "yes"),
+            ("Skip OMP setup", "OMP 설정 건너뛰기", "skip"),
+        ]);
+        if text.starts_with("Use local OMP?") {
+            self.choice(
+                tr(
+                    "Use the copy already on this computer?",
+                    "이 컴퓨터에 있는 OMP를 사용할까요?",
+                ),
+                tr(
+                    "OMP connects your AI account to Discord.",
+                    "OMP는 AI 계정을 Discord와 연결해 주는 프로그램이에요.",
+                ),
+                Some(0),
+            )
+        } else {
+            self.choice(
+                tr("Download OMP for chat? You can also set up just the panel.", "채팅에 필요한 OMP를 받을까요? 건너뛰면 상황판만 설정할 수 있어요."),
+                tr("Chat needs a compatible OMP. We can download a verified copy (331 MB) without replacing your programs.", "채팅하려면 호환되는 OMP가 필요해요. 기존 프로그램은 그대로 두고 안전성을 확인한 OMP(331 MB)를 받을 수 있어요."),
+                Some(0),
+            )
+        }
+    }
+
+    fn account_prompt(&mut self, text: &str) -> win::AnyResult<()> {
+        self.menu = chat_menu(text, &self.models, *KOREAN);
+        let question = if self.models.is_empty() {
+            tr(
+                "No models found in OMP. Sign in, enter a model, or decide later.",
+                "OMP에서 모델을 찾지 못했어요. 로그인하거나 직접 입력하세요. 나중에 해도 돼요.",
+            )
+        } else {
+            tr(
+                "Which account should answer? API accounts can cost extra.",
+                "어떤 계정으로 답할까요? API 계정은 별도 요금이 나올 수 있어요.",
+            )
+        };
+        let select = self
+            .menu
+            .first()
+            .and_then(|(_, value)| (!value.starts_with("provider:")).then_some(0));
+        self.choice(
+            question,
+            tr("Choose a subscription or account already connected to OMP. Cataly saves the model name, not your login.", "OMP에 연결한 구독이나 계정을 그대로 쓸 수 있어요. Cataly는 로그인 정보를 복사하지 않고 모델 이름만 저장해요."),
+            select,
+        )
+    }
+
+    fn model_prompt(&mut self, text: &str) -> win::AnyResult<()> {
+        let select = (self.models.len() == 1).then_some(0);
+        self.menu = self
+            .models
+            .drain(..)
+            .map(|model| (model.clone(), model))
+            .collect();
+        if text.contains("N/P:") {
+            self.menu.extend(options(&[
+                ("Next page", "다음 페이지", "n"),
+                ("Previous page", "이전 페이지", "p"),
+            ]));
+        }
+        self.choice(
+            tr(
+                "Which model would you like to use?",
+                "어떤 모델을 사용할까요?",
+            ),
+            tr(
+                "Choose the AI that will reply in Discord. Only models listed by OMP are shown.",
+                "Discord에서 대답할 AI를 골라 주세요. OMP에서 찾은 모델만 보여 드려요.",
+            ),
+            select,
+        )
+    }
+
+    fn voice_prompt(&mut self, join: bool) -> win::AnyResult<()> {
+        if join {
+            self.menu = options(&[
+                (
+                    "Keep current setting (manual if new)",
+                    "그대로 두기 (처음이면 수동)",
+                    "",
+                ),
+                (
+                    "Automatically join me for conversation",
+                    "자동으로 통화 시작",
+                    "on",
+                ),
+                (
+                    "Manual only: /voice start",
+                    "직접 시작: /voice start",
+                    "off",
+                ),
+            ]);
+            self.choice(
+                tr(
+                    "Join when you are alone?",
+                    "혼자 있을 때 자동으로 통화할까요?",
+                ),
+                tr(
+                    "Calls use your Codex subscription quota.",
+                    "통화하면 Codex 구독 사용량을 써요.",
+                ),
+                Some(0),
+            )
+        } else {
+            self.menu = options(&[
+                (
+                    "Keep current setting (off if new)",
+                    "그대로 두기 (처음이면 음성 끄기)",
+                    "",
+                ),
+                ("Codex subscription", "Codex 구독", "Codex"),
+                ("OpenAI API", "OpenAI API", "OpenAI"),
+                ("Gemini API", "Gemini API", "Gemini"),
+                ("Off", "음성 끄기", "Off"),
+            ]);
+            self.choice(
+                tr(
+                    "Codex requires a separate login. API calls are billed separately.",
+                    "Codex는 별도 로그인이 필요해요. API 통화는 별도 요금이 나와요.",
+                ),
+                tr(
+                    "Voice is optional. For text chat only, leave this as it is.",
+                    "음성 통화도 쓸까요? 글로만 대화하려면 처음 선택된 그대로 ‘다음’을 누르세요.",
+                ),
+                Some(0),
+            )
+        }
+    }
+
+    fn start_prompt(&mut self, text: &str) -> win::AnyResult<()> {
+        self.append_log(text);
+        self.menu = options(&[
+            ("Start chat now", "지금 채팅 시작", "start"),
+            ("Leave chat off", "채팅을 켜지 않기", "skip"),
+        ]);
+        self.choice(
+            tr("Start chat now?", "지금 채팅을 시작할까요?"),
+            tr("The hub is running but chat is off. Starting it can process waiting messages and use your account.", "Cataly는 실행 중이지만 채팅은 꺼져 있어요. 켜면 기다리던 메시지를 처리하면서 계정 사용량을 쓸 수 있어요."),
+            None,
+        )
+    }
+
     fn prompt(&mut self, secret: bool, text: &str) -> win::AnyResult<()> {
         let text = visible(text);
+        let mut hint = None;
         let (stage, question) = match (secret, text.as_str()) {
-            (true, "Bot token (not shown):") => (
+            (true, "Bot token (not shown):" | "Paste your Discord bot token:") => (
                 Stage::SecretPrompt,
-                "Paste your Discord bot token here. It stays hidden.",
+                tr(
+                    "Paste the bot token below. Keep it secret. Resetting it stops any bot using the old token.",
+                    "복사한 봇 토큰을 아래에 붙여 넣으세요. 남에게 알려주지 마세요. 재발급하면 이전 토큰은 더 이상 작동하지 않아요.",
+                ),
             ),
             (true, text) => (Stage::SecretPrompt, text),
             (false, text)
-                if text.starts_with("Install OMP?") || text.starts_with("Use local OMP?") =>
+                if text.starts_with("Install OMP?")
+                    || text.starts_with("Repair OMP?")
+                    || text.starts_with("Use local OMP?") =>
             {
-                self.choices
-                    .items()
-                    .add(&OMP_OPTIONS.map(|(label, _)| label))?;
-                self.choices.items().select(Some(0));
-                (Stage::Choice, text)
+                return self.omp_prompt(text);
             }
+            (false, text) if text.starts_with("OMP chat:") || text.starts_with("Current chat:") => {
+                return self.account_prompt(text);
+            }
+            (false, text) if text.starts_with("Chat model:") && !self.models.is_empty() => {
+                return self.model_prompt(text);
+            }
+            (false, text) if text.starts_with("Start chat?") => return self.start_prompt(text),
             (false, text)
                 if text.starts_with("Chat sign-in:") || text.starts_with("Other chat models:") =>
             {
-                self.choices
-                    .items()
-                    .add(&ACCOUNT_OPTIONS.map(|(label, _)| label))?;
-                self.choices
-                    .items()
-                    .select(Some(u32::from(text.starts_with("Other chat models:"))));
-                (Stage::Choice, text)
+                self.menu = options(&[
+                    ("Sign in with ChatGPT", "ChatGPT 로그인", "login"),
+                    ("Continue without signing in", "로그인 없이 계속", "skip"),
+                ]);
+                return self.choice(
+                    text,
+                    text,
+                    Some(u32::from(text.starts_with("Other chat models:"))),
+                );
             }
             (false, text) if text.starts_with("Codex sign-in:") => (Stage::Acknowledge, text),
             (false, text) if text.starts_with("Codex CLI required:") => {
                 (Stage::CodexRequired, text)
             }
-            (false, text) if text.starts_with("Discord voice:") => {
-                self.choices
-                    .items()
-                    .add(&VOICE_OPTIONS.map(|(label, _)| label))?;
-                self.choices.items().select(Some(0));
-                (
-                    Stage::Choice,
-                    "Codex uses your subscription and requires Codex CLI. API keys are billed separately.",
-                )
-            }
+            (false, text) if text.starts_with("Discord voice:") => return self.voice_prompt(false),
             (false, text) if text.starts_with("Codex auto-join:") => {
-                self.choices
-                    .items()
-                    .add(&JOIN_OPTIONS.map(|(label, _)| label))?;
-                self.choices.items().select(Some(0));
+                return self.voice_prompt(true);
+            }
+            (false, "Apply these changes? [Y/n]") => (
+                Stage::Apply,
+                tr(
+                    "Save these settings and start Cataly?",
+                    "이대로 저장하고 시작할까요?",
+                ),
+            ),
+            (
+                false,
+                "Press Enter once it is on:"
+                | "Select Continue after saving the change in Discord.",
+            ) => {
+                hint = Some(tr(
+                    "In the Discord portal, go to Bot → Privileged Gateway Intents.",
+                    "Discord 앱에서 Bot → Privileged Gateway Intents로 이동하세요.",
+                ));
                 (
-                    Stage::Choice,
-                    "Join when you are alone? Calls use your Codex subscription quota.",
+                    Stage::Acknowledge,
+                    tr(
+                        "Turn on Message Content Intent, click Save Changes, then Continue.",
+                        "Message Content Intent를 켜고 Save Changes를 누른 뒤 ‘다음’을 누르세요.",
+                    ),
                 )
             }
-            (false, text)
-                if text.starts_with("Chat model:") && self.choices.items().count()? > 0 =>
-            {
-                self.choices.items().add(&["Panel only (no chat)"])?;
-                let prompt = if text.contains("N/P:") {
-                    "Select a chat model or enter provider/id. N/P: next/previous page."
-                } else {
-                    "Select a chat model or enter provider/id. Leave blank for panel only."
-                };
-                (Stage::Choice, prompt)
-            }
-            (false, "Apply these changes? [Y/n]") => (Stage::Apply, "Apply these changes?"),
-            (false, "Press Enter once it is on:") => (
-                Stage::Acknowledge,
-                "Continue once you have saved the Message Content Intent in Discord.",
+            (false, text) if text.starts_with("Enter a chat model") => (
+                Stage::PlainPrompt,
+                tr(
+                    "Enter the full OMP model name (provider/id). Leave blank to skip.",
+                    "OMP에 표시된 모델 이름을 제공자/모델 형식으로 입력하세요. 비워 두면 건너뛰어요.",
+                ),
+            ),
+            (false, text) if text.starts_with("Which one is yours?") => (
+                Stage::PlainPrompt,
+                tr(text, "위 목록에서 내 Discord 서버의 번호를 입력하세요."),
             ),
             (false, text) => (Stage::PlainPrompt, text),
         };
-        self.append_log(question);
+        self.display_prompt(stage, question, hint)
+    }
+
+    fn display_prompt(
+        &mut self,
+        stage: Stage,
+        question: &str,
+        hint: Option<&str>,
+    ) -> win::AnyResult<()> {
+        let secret = stage == Stage::SecretPrompt;
         self.question.hwnd().SetWindowText(question)?;
         let voice_key = secret && question.contains("voice API key");
         if voice_key || matches!(stage, Stage::Choice | Stage::CodexRequired) {
             self.guide = None;
         }
         self.screen(stage)?;
+        if let Some(hint) = hint {
+            self.status.hwnd().SetWindowText(hint)?;
+        }
         if question.starts_with("Codex sign-in:") {
-            self.action.hwnd().SetWindowText("&Sign in with ChatGPT")?;
+            self.action
+                .hwnd()
+                .SetWindowText(tr("&Sign in with ChatGPT", "ChatGPT 로그인"))?;
         }
         if voice_key {
             self.status.hwnd().SetWindowText(
-                "Use the voice provider's API key, not your Discord bot token. Calls are billed to this key.",
+                tr("Use the voice provider's API key, not your Discord bot token. Calls are billed to this key.", "Discord 봇 토큰이 아니라 음성 서비스의 API 키를 입력하세요. 이 키로 통화 요금이 청구돼요."),
             )?;
         }
         match stage {
@@ -657,9 +939,8 @@ impl Wizard {
         if stage == Stage::Finish {
             self.log.clear();
             let notice = std::mem::take(&mut self.notice);
-            if !notice.is_empty() {
-                self.append_log(&notice);
-            }
+            self.append_log(&notice);
+            self.notice = notice;
         }
         self.redraw_log()?;
         self.screen(stage)?;
@@ -710,7 +991,7 @@ impl Wizard {
                 Ok(Event::Model(model))
                     if self.stage == Stage::Connecting && self.completion.is_none() =>
                 {
-                    self.choices.items().add(&[model])?;
+                    self.models.push(model);
                 }
                 Ok(Event::Prompt { secret, text })
                     if self.stage == Stage::Connecting && self.completion.is_none() =>
@@ -719,6 +1000,9 @@ impl Wizard {
                     changed = true;
                 }
                 Ok(Event::Guide(guide)) => {
+                    if matches!(guide, Guide::Invite(_)) {
+                        self.status.hwnd().SetWindowText(tr("Click Invite bot, choose your Discord server and select Authorize. Setup continues automatically.", "‘내 서버에 봇 초대’를 눌러 서버를 고르고 승인하세요. 연결되면 자동으로 넘어가요."))?;
+                    }
                     self.guide = Some(guide);
                     self.update_link()?;
                 }
@@ -848,7 +1132,7 @@ fn edit(window: &gui::WindowMain, control_style: co::ES) -> gui::Edit {
     gui::Edit::new(
         window,
         gui::EditOpts {
-            position: gui::dpi(24, 370),
+            position: gui::dpi(24, 395),
             width: gui::dpi_x(WIDTH - 48),
             control_style,
             window_style: HIDDEN | co::WS::TABSTOP,

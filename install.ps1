@@ -164,7 +164,11 @@ function Get-ReleaseFile([string] $Url, [string] $Destination, [long] $Cap, [int
 function Read-Asset([string] $Name, [long] $Cap) {
     $Destination = Join-Path $Tmp $Name
     if ($From) {
-        Copy-Bounded (Join-Path $From $Name) $Destination $Cap
+        try {
+            Copy-Bounded (Join-Path $From $Name) $Destination $Cap
+        } catch [IO.FileNotFoundException] {
+            throw "Missing $Name in $From. Run cataly-windows-x64-setup.exe from GitHub Releases, or point -From at a complete signed release folder: SHA256SUMS, SHA256SUMS.sig, cataly-<version>-windows-x64 and cataly-<version>.ts from the same release."
+        }
     } else {
         Get-ReleaseFile "https://github.com/$Repo/releases/download/$Tag/$Name" $Destination $Cap 120
     }
@@ -240,8 +244,31 @@ try {
     if ($Prefix) { $InstallArgs += @('--prefix', $Prefix) }
     if ($NoPath -and -not $Update) { $InstallArgs += '--no-path' }
     Write-Host "Cataly $Version for windows-x64; release key $ReleaseKey"
-    & $Executable @InstallArgs
-    if ($LASTEXITCODE -ne 0) { throw "Cataly installer failed with status $LASTEXITCODE" }
+    # Setup displays the thrown message. Read Rust's UTF-8 stderr directly, without
+    # PowerShell 5.1 turning its first line into a terminating NativeCommandError.
+    $Start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $Start.UseShellExecute = $false
+    $Start.CreateNoWindow = $true
+    $Start.WorkingDirectory = $PWD.ProviderPath
+    $Start.RedirectStandardError = $true
+    $Start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    # Framework has no ArgumentList. Paths cannot contain quotes; double trailing
+    # backslashes so a folder ending in '\' cannot escape its closing quote.
+    $Start.Arguments = ($InstallArgs | ForEach-Object {
+        if ($_.Contains('"')) { throw 'An installation path cannot contain a double quote.' }
+        '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+    $Installer = [Diagnostics.Process]::Start($Start)
+    try {
+        $Detail = $Installer.StandardError.ReadToEnd()
+        $Installer.WaitForExit()
+        if ($Installer.ExitCode -ne 0) {
+            $Failure = "Cataly installer failed with status $($Installer.ExitCode)"
+            if ($Detail.Trim()) { $Failure += ": $($Detail.Trim())" }
+            throw $Failure
+        }
+        if ($Detail) { [Console]::Error.Write($Detail) }
+    } finally { $Installer.Dispose() }
     if (-not $NoPath -and -not $Update) {
         $Program = if ($Prefix) { $Prefix } else { Join-Path $env:LOCALAPPDATA 'Cataly' }
         $Bin = (Resolve-Path -LiteralPath (Join-Path $Program 'bin')).ProviderPath

@@ -19,6 +19,38 @@ fn github(base: &http::Base) -> bool {
         )
 }
 
+/// An interrupted setup can leave a completed download without a saved config path.
+/// Authenticate the private file before running even its version command.
+pub(super) fn matches_pin(path: &Path, digest: &str, size: u64) -> bool {
+    use std::io::Read;
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(_parents) = private::windows_transcript_path(path) else {
+        return false;
+    };
+    if private::check_private_dir(parent).is_err() {
+        return false;
+    }
+    let Ok(Some(file)) = private::open_checked_private(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.len() == size) {
+        return false;
+    }
+    let mut reader = file.take(size);
+    let mut hash = Context::new(&SHA256);
+    let mut buf = vec![0; 64 * 1024];
+    while reader.limit() != 0 {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => hash.update(buf.get(..n).unwrap_or_default()),
+        }
+    }
+    sys::hex(hash.finish().as_ref()) == digest
+}
+
 /// Download one fixed GitHub release asset, verifying it before publishing under a new name.
 pub(super) async fn install(
     url: &str,
@@ -180,6 +212,25 @@ mod tests {
             Some(bytes)
         );
         assert_eq!(fs::read_dir(root.join("bin")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reuse_requires_a_private_copy_with_the_pinned_contents() {
+        let root = scratch("tool-reuse");
+        let bin = root.join("bin");
+        let destination = bin.join("omp.exe");
+        let bytes = executable_head();
+        let size = bytes.len() as u64;
+        let digest = release::sha256(&bytes);
+        assert!(!matches_pin(&destination, &digest, size));
+        let mut stage = Stage::create(&destination).unwrap();
+        stage.write(&bytes).unwrap();
+        stage.publish(&digest, size).unwrap();
+        assert!(matches_pin(&destination, &digest, size));
+        assert!(!matches_pin(&destination, &digest, size + 1));
+        assert!(!matches_pin(&destination, &release::sha256(b"bad"), size));
+        grant_world_read(&bin);
+        assert!(!matches_pin(&destination, &digest, size));
     }
 
     #[test]

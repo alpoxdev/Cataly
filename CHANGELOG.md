@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.24 (2026-12-17)
+
+- Windows Setup lets you choose your OMP connection and chat model, even when OMP
+  already has a default. It offers a compatible copy if OMP is missing or too old,
+  guides you in Korean or English, and checks chat separately from the Discord panel.
+- Windows can restore a missing bridge when starting chat. Signed Setup preserves
+  recognized folders blocking the `current` file and refuses unrelated data.
+  Incomplete local releases now explain how to get the signed installer.
 - Managed Superkit updates accept translated top-level READMEs, including the Chinese
   README added in v0.7.6, after matching their contents to the pinned commit.
 

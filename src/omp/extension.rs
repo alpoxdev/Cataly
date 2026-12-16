@@ -99,6 +99,20 @@ pub(crate) fn check() -> Result<(), String> {
     check_at(&link()?)
 }
 
+/// A running Windows hub can outlive a removed bridge. Only the installed runtime may
+/// restore its missing copy, using the same lock and release receipt as hub startup.
+/// Health checks stay read-only; an existing foreign or modified file is never replaced.
+pub(crate) fn check_for_start() -> Result<(), String> {
+    let link = link()?;
+    #[cfg(windows)]
+    if std::fs::symlink_metadata(&link).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        && crate::sys::install::runtime_behind()?.is_some()
+    {
+        return Err("Cataly was updated. Restart the hub before starting chat.".into());
+    }
+    check_at(&link)
+}
+
 #[cfg(unix)]
 fn check_at(link: &Path) -> Result<(), String> {
     let hint = "see `cataly status --install`";

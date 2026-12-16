@@ -183,8 +183,18 @@ For scripted installs, use `npm install --global cataly` or the release's `insta
 ```
 
 The Windows installers verify the signed release and install under `%LOCALAPPDATA%\Cataly`.
-The wizard reuses OMP or offers to install it if missing. For ChatGPT chat, sign in through
-your browser and select a model. Start at sign-in is preselected on a fresh install. Open
+Setup checks the OMP version and offers a verified copy if needed, without replacing your OMP.
+Choose **Use my OMP default** or **Use my OMP connection** to pick a provider and model.
+OMP keeps your login and manages multiple accounts for the same provider. API accounts can incur
+separate charges. You can also sign in to ChatGPT in your browser or set up the panel without chat.
+After **Apply**, check chat separately from the panel. Send messages in the home channel
+(usually `#cataly`). Starting stopped chat can process waiting messages.
+
+For repairs, reopen Setup and choose **Install / Update**. Keep `CatalyData` and its secrets.
+If a `current` folder conflict remains, check only that folder as directed. A downloaded binary
+alone is not a signed release folder; if `SHA256SUMS` is missing, use the Setup download above.
+
+Start at sign-in is preselected on a fresh install. Open
 the latest Setup and choose **Update** to restart a running hub on the new release and keep
 your settings. New local sessions run
 headless by default. To watch them in Tern, open Tern and set `runtime = "tern"` under

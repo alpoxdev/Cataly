@@ -11,7 +11,7 @@ use crate::cli::args::Parsed;
 use crate::proto::method;
 
 /// A start binds within 30 s and a stop ends within 22 s (DESIGN 9.4); both with margin.
-const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(75);
+pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(75);
 /// A Slack upload: ticket and completion calls plus the 60 s transfer.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(150);
 

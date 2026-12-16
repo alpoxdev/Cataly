@@ -17,6 +17,10 @@ use crate::config::{Config, Language};
 use crate::proto::{Status, method};
 #[cfg(unix)]
 use crate::sys::command::{KILL_GRACE, Output, Spec};
+#[cfg(windows)]
+use crate::sys::install::check_install_links;
+#[cfg(unix)]
+use crate::sys::install::check_links as check_install_links;
 use crate::sys::install::{self as layout_ops, Layout, Staged};
 use crate::sys::lock::{self, HubLock, LockOutcome};
 use crate::sys::package::{Manager, Package};
@@ -253,9 +257,11 @@ fn workers_update(paths: &Paths, say: Say) -> String {
 }
 
 /// `omp --version` as `(a, b, c)`, or `None` when OMP is absent or says nothing usable.
-async fn omp_version() -> Option<(u64, u64, u64)> {
+async fn omp_version(paths: &Paths) -> Option<(u64, u64, u64)> {
     use crate::sys::command::{KILL_GRACE, Output, Spec};
-    let argv = ["omp".to_string(), "--version".to_string()];
+    // Setup can pin a compatible private OMP while an older one remains on PATH.
+    let program = loaded(paths).map_or_else(|| "omp".to_string(), |cfg| cfg.omp.path);
+    let argv = [program, "--version".to_string()];
     let done = crate::sys::command::run(&Spec {
         argv: &argv,
         cwd: None,
@@ -272,11 +278,11 @@ async fn omp_version() -> Option<(u64, u64, u64)> {
 }
 
 /// IR req. 25: a first install warns; an update or rollback is held while OMP is too old.
-async fn omp_gate(minimum: &str, first: bool, say: Say) -> Result<(), Outcome> {
+async fn omp_gate(paths: &Paths, minimum: &str, first: bool, say: Say) -> Result<(), Outcome> {
     let Some(min) = Version::parse(minimum) else {
         return Ok(());
     };
-    match omp_version().await {
+    match omp_version(paths).await {
         None => {
             out::line(&say.warning(&say.omp_missing()));
             Ok(())
@@ -337,7 +343,7 @@ async fn install(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
     if let Err(e) = program_separate(&l, paths) {
         return Outcome::Held(e);
     }
-    if let Err(e) = layout_ops::check_links(&l) {
+    if let Err(e) = check_install_links(&l) {
         return Outcome::Held(e);
     }
     let _lock = match take_lock(&l, say) {
@@ -373,13 +379,25 @@ async fn from_folder(
     restart: bool,
     say: Say,
 ) -> Outcome {
-    if let Err(e) = layout_ops::check_links(l) {
+    if let Err(e) = check_install_links(l) {
         return Outcome::Held(e);
     }
     let staged = match layout_ops::stage(l, from, source).await {
         Ok(s) => s,
         Err(e) => return Outcome::Held(say.nothing_changed(&e)),
     };
+    #[cfg(windows)]
+    match layout_ops::repair_current(l, &staged.record) {
+        Ok(Some(backup)) => out::line(&format!(
+            "Saved the old `current` folder at {}",
+            backup.display()
+        )),
+        Ok(None) => {}
+        Err(why) => {
+            staged.discard();
+            return Outcome::Held(why);
+        }
+    }
     let Some(current) = l.current_version() else {
         return first_install(l, paths, staged, say).await;
     };
@@ -389,9 +407,11 @@ async fn from_folder(
     );
     match (new, old) {
         (Some(n), Some(o)) if n == o => {
-            let result = layout_ops::place(l, staged)
-                .and_then(|_| layout_ops::create_links(l))
-                .and_then(|()| layout_ops::sync_runtime(l).map(drop));
+            let result = layout_ops::place(l, staged).and_then(|_| layout_ops::create_links(l));
+            #[cfg(unix)]
+            let result = result.and_then(|()| layout_ops::sync_runtime(l).map(drop));
+            #[cfg(windows)]
+            let result = result.and_then(|()| layout_ops::settle_records(l, None).map(drop));
             match result {
                 Ok(()) => Outcome::Done(say.already_installed(&current)),
                 Err(e) => Outcome::Held(e),
@@ -430,7 +450,7 @@ async fn first_install(l: &Layout, paths: &Paths, staged: Staged, say: Say) -> O
         return Outcome::Held(why);
     }
     let minimum = report.map_or_default(|r| r.omp_minimum);
-    let _ = omp_gate(&minimum, true, say).await;
+    let _ = omp_gate(paths, &minimum, true, say).await;
     let version = staged.record.version.clone();
     let result = layout_ops::place(l, staged)
         .and_then(|_| layout_ops::switch(l, &version))
@@ -467,7 +487,7 @@ async fn switch_to(
             return Outcome::Held(e);
         }
     };
-    if let Err(o) = omp_gate(&report.omp_minimum, false, say).await {
+    if let Err(o) = omp_gate(paths, &report.omp_minimum, false, say).await {
         staged.discard();
         return o;
     }
@@ -1140,7 +1160,7 @@ async fn package_update(
     if let Err(why) = store_preflight(paths, &report, current) {
         return back.go(running, why).await;
     }
-    if let Err(Outcome::Held(why)) = omp_gate(&report.omp_minimum, false, say).await {
+    if let Err(Outcome::Held(why)) = omp_gate(paths, &report.omp_minimum, false, say).await {
         return match back.reinstall(running).await {
             Ok(()) => Outcome::Held(say.installed_again(&why, current)),
             Err(e) => Outcome::NeedsAttention(say.install_again_failed(&why, current, &e)),
@@ -1338,7 +1358,7 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         Ok(r) => r,
         Err(e) => return Outcome::Held(e),
     };
-    if let Err(o) = omp_gate(&report.omp_minimum, false, say).await {
+    if let Err(o) = omp_gate(paths, &report.omp_minimum, false, say).await {
         return o;
     }
     if let Err(why) = store_preflight(paths, &report, &current) {
