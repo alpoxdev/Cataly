@@ -156,7 +156,7 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
             super::lead::write(t, &write, crate::sys::now_ms())
         }),
         Request::Lanes(write, r) => step(tx, r, |t| {
-            super::lanes::write(t, &write, crate::sys::now_ms())
+            super::lanes::write(t, *write, crate::sys::now_ms())
         }),
         Request::Coord(write, r) => step(tx, r, |t| {
             super::coord::write(t, &write, crate::sys::now_ms())

@@ -210,7 +210,7 @@ impl<T: Runtime> Intake<T> {
     async fn sync_proof(&self, proof: &ProofCard, view: View) -> Result<(), String> {
         let at = if let Some(receipt) = &proof.receipt {
             let at = address(receipt).ok_or("invalid proof receipt")?;
-            if receipt.render == view.render {
+            if receipt.render == view.render && receipt.quiet == proof.quiet {
                 self.open_proof(proof, view, at);
                 return Ok(());
             }
@@ -226,6 +226,7 @@ impl<T: Runtime> Intake<T> {
             channel: at.0.to_string(),
             message: at.1.to_string(),
             render: view.render,
+            quiet: proof.quiet,
         };
         self.open_proof(proof, view, at);
         self.lanes

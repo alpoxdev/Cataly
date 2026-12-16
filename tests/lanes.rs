@@ -1120,6 +1120,20 @@ fn check_owner_alerts(lead: &str, urgent_deliveries: i64) {
         urgent_deliveries,
         "wrong home room delivery count for an urgent alert"
     );
+    if !lead.is_empty() {
+        hub.until(WAIT, || {
+            recovery::db(&hub)
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbox i JOIN events e ON i.identity = 'event:' || e.id \
+                     WHERE e.kind = 'work.alert' AND e.subject = 'u-1' AND e.urgent = 1 \
+                     AND i.target = 'lead' AND i.urgent = 1 AND i.state = 'pending')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+                .then_some(())
+        });
+    }
     hub.stop();
 }
 
@@ -1412,6 +1426,59 @@ fn reopen_after_proof(hub: &TestHub) {
     lane(hub, "close", &close).unwrap();
     hub.fixture("omp", "hold", None);
     hub.fixture("omp", "release", None);
+}
+
+#[test]
+fn quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake() {
+    let (mut hub, _) =
+        lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("lane_after_proof_commit"),
+    ));
+    start(&mut hub);
+    open(&hub, "quiet", &json!({}));
+    let _ = lane(
+        &hub,
+        "submit",
+        &json!({ "key": "quiet", "evidence": "private proof /home/someone/proj/test.log" }),
+    );
+    hub.wait_exit(WAIT);
+    let saved = stored_record(&hub, "quiet");
+    assert_eq!(saved["submissions"][0]["receipt"]["render"], "Result");
+    let db = recovery::db(&hub);
+    let notices = || {
+        db.query_row(
+            "SELECT COUNT(*), COUNT(d.event_id) FROM events e
+             LEFT JOIN event_deliveries d ON d.event_id = e.id
+             WHERE e.kind = 'work.submitted' AND e.subject = 'quiet'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(notices(), (1, 0), "no relay may receive the proof");
+
+    hub.env.clear();
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (record(&hub, "quiet")["state"] == "closed").then_some(())
+    });
+    let delivered = hub.until(WAIT, || {
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM inbox WHERE target = 'lead'
+                 AND instr(text, '[event work.submitted]') > 0
+                 AND instr(text, 'private proof [path removed]') > 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (count > 0).then_some(count)
+    });
+    assert_eq!(delivered, 1);
+    assert_eq!(notices(), (1, 0));
+    hub.stop();
 }
 
 /// The command passes but leaves tracked changes after the first check for unsent work.

@@ -17,7 +17,8 @@
 - Backups scan files for secret-shaped strings faster. Without custom patterns, the
   hub no longer makes a text copy of binary files during the scan.
 - The hub replaces recurring notices and enforces the inbox limit without scanning
-  a week of finished messages.
+  a week of finished messages. When full, the inbox retires older ordinary notices before
+  urgent ones. Owner messages remain protected.
 - With `owner_alerts = false`, urgent work alerts go to Cataly when it is configured,
   even if stopped. Otherwise urgent alerts still reach the owner directly.
 - In threads handled by Cataly, check outputs and submission notes go to Cataly instead

@@ -2773,7 +2773,7 @@ mod tests {
     }
 
     /// The carried fix of milestone 4: with no session reading, a recurring summary leaves one
-    /// undelivered entry however often it comes, and the cap retires the oldest non-owner entries
+    /// undelivered entry however often it comes, and the cap retires the oldest ordinary entries
     /// while every owner message stays.
     #[tokio::test]
     async fn inbox_is_bounded_and_keeps_owner_messages() {

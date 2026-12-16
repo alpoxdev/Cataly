@@ -27,6 +27,9 @@ pub(crate) struct ProofReceipt {
     pub(crate) channel: String,
     pub(crate) message: String,
     pub(crate) render: ProofRender,
+    /// A policy change can require editing a card even when its buttons are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) quiet: bool,
 }
 
 /// The submission's current display state, independent of the recorded Discord render.
@@ -45,6 +48,7 @@ pub(crate) struct ProofCard {
     pub(crate) id: String,
     pub(crate) thread: Option<String>,
     pub(crate) body: String,
+    pub(crate) quiet: bool,
     pub(crate) status: ProofStatus,
     pub(crate) created_at_ms: i64,
     pub(crate) attempt_room: Option<String>,
@@ -165,7 +169,7 @@ impl Record {
     fn needs_proof_card(&self) -> bool {
         // Queue candidates without a category lookup under the queue lock. Resolve the
         // current mode when rendering, including after a config reload.
-        self.submissions.iter().any(|s| self.shows_card(s, false))
+        self.submissions.iter().any(|s| self.shows_card(s))
     }
 
     fn current_submission(&self, s: &Submission) -> bool {
@@ -176,13 +180,13 @@ impl Record {
     /// hears it (`work.submitted`). Only a card the owner must answer goes there, and a card
     /// already posted (or whose create was attempted) is kept up to date. The same applies
     /// when Cataly takes the thread now or took it at submission.
-    fn shows_card(&self, s: &Submission, cataly: bool) -> bool {
+    fn shows_card(&self, s: &Submission) -> bool {
         !matches!(s.phase, Phase::Queued | Phase::Checking)
             && !s
                 .receipt
                 .as_ref()
                 .is_some_and(|r| r.render == ProofRender::Result)
-            && ((self.thread.is_some() && !cataly && !s.quiet)
+            && ((self.thread.is_some() && !s.quiet)
                 || s.receipt.is_some()
                 || s.attempt_room.is_some()
                 || (s.phase == Phase::Owner && self.current_submission(s)))
@@ -329,12 +333,31 @@ impl<R: Runtime> Lanes<R> {
         });
     }
 
-    fn tell_submission(&self, key: &str, body: String) {
-        self.emit(
-            Emit::new(EventKind::WorkSubmitted, Severity::Info, true, key)
-                .with("lane", key)
-                .with("proof", body),
-        );
+    /// A quiet result can retire its only card. Commit the lead's notice in the same
+    /// revision so the stream cursor can recover it even if the hub dies before the wake.
+    async fn tell_submission(
+        &self,
+        rec: &Record,
+        rev: super::Revision,
+        note: &str,
+        body: Option<String>,
+    ) -> Result<super::Revision, String> {
+        let save = Self::record_save(rec, Some(rev), Some(note.into()), None)?;
+        let Some(body) = body else {
+            return self.commit_record(rec, save).await;
+        };
+        let emit = Emit::new(EventKind::WorkSubmitted, Severity::Info, true, &rec.key)
+            .with("lane", &rec.key)
+            .with("proof", body);
+        let write = super::LaneWrite::SaveWithNotice {
+            save: Box::new(save),
+            notice: crate::jobs::event::build("hub", emit, &[], false, &[], now_ms()),
+        };
+        let rev = self.commit_record(rec, write).await?;
+        #[cfg(debug_assertions)]
+        crate::sys::fault::point("lane_after_proof_commit");
+        self.env.event_stream.wake_after_commit();
+        Ok(rev)
     }
 
     pub(super) async fn advance_submission(&self, key: &str) -> Result<(), String> {
@@ -373,7 +396,11 @@ impl<R: Runtime> Lanes<R> {
                     "The hub stopped before recording the result. Inspect the work before submitting again.",
                 )]
             };
+            // Checks can run across a config reload. Capture the stricter policy before
+            // recording the result, including results that will never need a card.
+            let quiet = rec.submission()?.quiet || self.cataly_takes(rec.discord_thread()).await;
             let s = rec.submission()?;
+            s.quiet = quiet;
             s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
                 Phase::Return
             } else if results.iter().any(|o| o.owner && !o.pass) {
@@ -389,13 +416,13 @@ impl<R: Runtime> Lanes<R> {
                     channel: String::new(),
                     message: String::new(),
                     render: ProofRender::Result,
+                    quiet: true,
                 });
             }
             let body = s.body();
             rev = self
-                .save(&rec, Some(rev), Some("proof recorded".into()))
+                .tell_submission(&rec, rev, "proof recorded", Some(body))
                 .await?;
-            self.tell_submission(key, body);
             self.status_word(&rec).await;
             self.approvals.notify_one();
         }
@@ -411,14 +438,12 @@ impl<R: Runtime> Lanes<R> {
             let pending = rec.submission()?;
             pending.results.extend(unsent);
             pending.phase = Phase::Return;
+            pending.quiet = quiet;
             // Cataly heard a pass, but a quiet card cannot explain this return.
             let correction = quiet.then(|| pending.body());
             rev = self
-                .save(&rec, Some(rev), Some("work changed before close".into()))
+                .tell_submission(&rec, rev, "work changed before close", correction)
                 .await?;
-            if let Some(body) = correction {
-                self.tell_submission(key, body);
-            }
         }
         if rec.submission()?.phase == Phase::Return {
             self.return_submission(key, rec, rev).await?;
@@ -475,7 +500,30 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    pub(crate) async fn proof_cards(&self) -> Vec<ProofCard> {
+    /// Never render a newly private card until that decision survives a restart.
+    /// Take the lane turn only on the transition and re-read after the category lookup.
+    async fn protect_proofs(&self, key: &str) -> Result<Record, String> {
+        let _turn = self.turn(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
+        let mut changed = false;
+        for s in &mut rec.submissions {
+            if !s.quiet
+                && !s
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.render == ProofRender::Result)
+            {
+                s.quiet = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&rec, Some(rev), None).await?;
+        }
+        Ok(rec)
+    }
+
+    async fn proof_candidates(&self) -> Vec<crate::store::lanes::LaneRow> {
         let mut queue = self.proof_queue.lock().await;
         let rows = if let Some(keys) = queue.as_ref() {
             let keys = keys.clone();
@@ -510,21 +558,40 @@ impl<R: Runtime> Lanes<R> {
             drop(queue);
             rows
         };
-        let Ok(rows) = rows else {
-            return Vec::new();
-        };
+        rows.unwrap_or_default()
+    }
+
+    pub(crate) async fn proof_cards(&self) -> Vec<ProofCard> {
         let mut cards = Vec::new();
         let language = self.cfg().hub.language;
-        for row in rows {
+        for row in self.proof_candidates().await {
             let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
                 continue;
             };
             if !rec.needs_proof_card() {
                 continue;
             }
-            let cataly = self.cataly_takes(rec.discord_thread()).await;
+            let rec = if rec
+                .submissions
+                .iter()
+                .any(|s| !s.quiet && rec.shows_card(s))
+                && self.cataly_takes(rec.discord_thread()).await
+            {
+                match self.protect_proofs(&rec.key).await {
+                    Ok(protected) => protected,
+                    Err(why) => {
+                        crate::log::warn(
+                            "could not protect proof",
+                            &[("lane", &rec.key), ("error", &why)],
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                rec
+            };
             for s in &rec.submissions {
-                if !rec.shows_card(s, cataly) {
+                if !rec.shows_card(s) {
                     continue;
                 }
                 let status = if !rec.current_submission(s) {
@@ -546,7 +613,8 @@ impl<R: Runtime> Lanes<R> {
                     run: s.run.clone(),
                     id: s.id.clone(),
                     thread: rec.thread.clone(),
-                    body: s.body_in(language, cataly || s.quiet),
+                    body: s.body_in(language, s.quiet),
+                    quiet: s.quiet,
                     status,
                     created_at_ms: s.created_at_ms,
                     attempt_room: s.attempt_room.clone(),
@@ -683,14 +751,14 @@ mod tests {
         let mut cases = Vec::new();
         for phase in phases {
             for render in renders {
-                for bits in 0..64 {
+                for bits in 0..32 {
                     cases.push((phase, render, bits));
                 }
             }
         }
         for &(phase, render, bits) in cases.iter().chain(cases.iter().rev()) {
-            let [thread, quiet, cataly, attempted, same_run, latest] =
-                [1, 2, 4, 8, 16, 32].map(|flag| bits & flag != 0);
+            let [thread, quiet, attempted, same_run, latest] =
+                [1, 2, 4, 8, 16].map(|flag| bits & flag != 0);
             rec.thread = thread.then(|| "discord:thread".into());
             let mut s = original.clone();
             s.phase = phase;
@@ -703,6 +771,7 @@ mod tests {
                 channel: "room".into(),
                 message: "message".into(),
                 render,
+                quiet,
             });
             rec.submissions = vec![s.clone()];
             if !latest {
@@ -714,13 +783,9 @@ mod tests {
                 (_, Some(_)) => true,
                 (_, None) if attempted => true,
                 (Phase::Owner, None) if same_run && latest => true,
-                _ => thread && !quiet && !cataly,
+                _ => thread && !quiet,
             };
-            assert_eq!(
-                rec.shows_card(&s, cataly),
-                expected,
-                "{phase:?} {render:?} {bits}"
-            );
+            assert_eq!(rec.shows_card(&s), expected, "{phase:?} {render:?} {bits}");
             if expected {
                 assert!(rec.needs_proof_card());
             }

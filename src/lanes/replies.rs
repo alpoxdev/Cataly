@@ -28,7 +28,7 @@ impl Reply {
         self.first.is_some()
     }
 
-    /// A separate terminal result is owed only until an ordinary hold notice carries it.
+    /// A lead-only alert leaves the terminal thread post to `finish`.
     pub(super) fn take_recovery_result(&mut self) -> bool {
         std::mem::take(&mut self.continuing)
     }

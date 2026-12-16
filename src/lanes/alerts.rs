@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use super::replies::Reply;
 use super::{Lanes, Posted};
 use crate::config::Language;
 use crate::host::Runtime;
@@ -53,8 +54,8 @@ struct Alert<'a> {
     urgent: bool,
     /// Off for an alert about a post to the lane's thread that failed: it goes to the home room.
     thread: bool,
-    /// An acknowledged reopen owes the reason for its terminal outcome, not just a heading.
-    recovery_result: bool,
+    /// Only an owner-facing hold notice can carry the promised terminal reply.
+    reopen: Option<&'a mut Reply>,
 }
 
 impl<'a> Alert<'a> {
@@ -64,7 +65,7 @@ impl<'a> Alert<'a> {
             detail,
             urgent,
             thread: true,
-            recovery_result: false,
+            reopen: None,
         }
     }
 }
@@ -183,9 +184,9 @@ impl<R: Runtime> Lanes<R> {
         self.alert(key, COST_WARNING, detail, false).await;
     }
 
-    pub(super) async fn alert_reopen_held(&self, key: &str, detail: &str) {
+    pub(super) async fn alert_reopen_held(&self, key: &str, detail: &str, reply: &mut Reply) {
         let alert = Alert {
-            recovery_result: true,
+            reopen: Some(reply),
             ..Alert::new("start held", detail, true)
         };
         self.raise(key, alert).await;
@@ -205,8 +206,9 @@ impl<R: Runtime> Lanes<R> {
     /// lead's inbox unless no lead is configured. A sleeping lead still has an inbox.
     async fn raise(&self, key: &str, alert: Alert<'_>) {
         let config = self.cfg();
+        let tell_owner = config.lanes.owner_alerts || (alert.urgent && config.lead.is_none());
         let mut words = said(key, alert.what).into_words(config.hub.language);
-        if alert.recovery_result {
+        if tell_owner && alert.reopen.is_some_and(Reply::take_recovery_result) {
             let _ = write!(
                 words,
                 "\nheld: {}; the work and worktree are kept",
@@ -217,7 +219,6 @@ impl<R: Runtime> Lanes<R> {
             words.push('\n');
             words.push_str(alert.detail);
         }
-        let tell_owner = config.lanes.owner_alerts || (alert.urgent && config.lead.is_none());
         let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)
             .with("lane", key)
             .with("what", alert.what)
@@ -413,17 +414,24 @@ mod tests {
 
     #[tokio::test]
     async fn recovering_reopen_failure_posts_one_terminal_notice() {
-        use super::super::replies::Reply;
         use super::super::startup::Ownership;
         use crate::host::StartError;
         use crate::host::startup::{Begin, Cleanup, Recovery, StartupOutcome, StartupStage};
 
         // The same terminal dispatch is used for failed startup and later failed reopen
         // completion. Begin at the acknowledged retry without waiting for OMP to time out.
-        for startup in [true, false] {
+        let quiet = format!(
+            "{EN}[work]\nowner_alerts = false\n[cataly]\nmodel = \"fake/chat\"\nautostart = false\n"
+        );
+        for (startup, config, recipient) in [
+            (true, EN, "owner"),
+            (false, EN, "owner"),
+            (true, quiet.as_str(), "lead"),
+            (false, quiet.as_str(), "lead"),
+        ] {
             let (rig, _keep) = lane(
                 "alert-reopen-failure",
-                EN,
+                config,
                 Some(THREAD),
                 None,
                 Posted::Confirmed,
@@ -474,13 +482,21 @@ mod tests {
             let posts = rig.posts();
             assert_eq!(posts.len(), 1, "{posts:?}");
             assert_eq!(posts[0].0, THREAD);
-            assert!(posts[0].1.contains("Its start is on hold."), "{posts:?}");
+            let event = rig.event();
+            let to = crate::jobs::event::field(event.fields.as_deref(), "to");
+            assert_eq!(to.as_deref(), Some(recipient));
+            if recipient == "lead" {
+                assert_eq!(event.text, "a-1: Its start is on hold.");
+                assert!(posts[0].1.starts_with("held: "), "{posts:?}");
+            } else {
+                assert!(posts[0].1.contains("Its start is on hold."), "{posts:?}");
+            }
             assert!(posts[0].1.contains(reason), "{posts:?}");
             assert!(
                 posts[0].1.contains("the work and worktree are kept"),
                 "{posts:?}"
             );
-            assert_eq!(rig.event().destinations, NOWHERE);
+            assert_eq!(event.destinations, NOWHERE);
             assert_eq!(rig.lanes.load("a-1").await.unwrap().0.state, State::Held);
         }
     }

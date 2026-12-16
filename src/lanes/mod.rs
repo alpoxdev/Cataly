@@ -470,15 +470,13 @@ impl<R: Runtime> Lanes<R> {
         self.write_record(rec, expect, note, owner, None).await
     }
 
-    async fn write_record(
-        &self,
+    fn record_save(
         rec: &Record,
         expect: Option<Revision>,
         note: Option<String>,
         owner: Option<OwnerAdmission>,
-        change: Option<&crate::host::model::ChangeReceipt>,
-    ) -> Result<Revision, String> {
-        let save = LaneWrite::Save {
+    ) -> Result<LaneWrite, String> {
+        Ok(LaneWrite::Save {
             key: rec.key.clone(),
             state: rec.state.name().into(),
             outcome: rec.outcome.clone(),
@@ -489,7 +487,18 @@ impl<R: Runtime> Lanes<R> {
             expect,
             note,
             owner,
-        };
+        })
+    }
+
+    async fn write_record(
+        &self,
+        rec: &Record,
+        expect: Option<Revision>,
+        note: Option<String>,
+        owner: Option<OwnerAdmission>,
+        change: Option<&crate::host::model::ChangeReceipt>,
+    ) -> Result<Revision, String> {
+        let save = Self::record_save(rec, expect, note, owner)?;
         // Commit a confirmed pin and retire only its own recovery record in one transaction.
         let write = match change {
             Some(change) => LaneWrite::ModelSave {
@@ -499,6 +508,10 @@ impl<R: Runtime> Lanes<R> {
             },
             None => save,
         };
+        self.commit_record(rec, write).await
+    }
+
+    async fn commit_record(&self, rec: &Record, write: LaneWrite) -> Result<Revision, String> {
         match self
             .env
             .store

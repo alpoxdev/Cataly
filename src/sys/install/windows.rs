@@ -330,10 +330,14 @@ pub(crate) fn repair_current(
     layout: &Layout,
     candidate: &Record,
 ) -> Result<Option<PathBuf>, String> {
-    let Err(problem) = current(layout) else {
-        return Ok(None);
+    let folder = match current(layout) {
+        Ok(Some(_)) => return Ok(None),
+        // A crash after the backup rename can leave a missing pointer in an installed
+        // tree. Require the same receipts and downgrade checks as a blocked pointer.
+        Ok(None) if entries(layout)?.is_none() => return Ok(None),
+        Ok(None) => None,
+        Err(problem) => Some(current_folder(layout).map_err(|_| problem)?),
     };
-    let (pin, empty) = current_folder(layout).map_err(|_| problem)?;
     let records = layout.read_records();
     let mut selected = records.iter().filter(|r| r.role == "current");
     let old = match (
@@ -364,6 +368,11 @@ pub(crate) fn repair_current(
         verify_files(layout, old)?;
     }
     let path = layout.current();
+    let Some((pin, empty)) = folder else {
+        let active = old.ok_or_else(|| pointer_conflict(layout, "missing active release"))?;
+        create_atomic(&path, active.version.as_bytes()).map_err(|e| pointer_conflict(layout, e))?;
+        return Ok(None);
+    };
     if !empty {
         let binary = hash_if_present(&path.join(BINARY), BINARY_MAX)
             .map_err(|e| pointer_conflict(layout, e))?;
@@ -388,6 +397,8 @@ pub(crate) fn repair_current(
     ));
     drop(pin);
     atomicwrites::move_atomic(&path, &backup).map_err(|e| pointer_conflict(layout, e))?;
+    #[cfg(debug_assertions)]
+    crate::sys::fault::point("install-windows-current-backed-up");
     if let Some(old) = old
         && let Err(error) = create_atomic(&path, old.version.as_bytes())
     {

@@ -162,8 +162,8 @@ impl<R: Runtime> Lanes<R> {
                 true,
             )
             .await;
-        } else if reply.is_some_and(Reply::take_recovery_result) {
-            self.alert_reopen_held(&rec.key, detail).await;
+        } else if let Some(reply) = reply {
+            self.alert_reopen_held(&rec.key, detail, reply).await;
         } else {
             self.alert(&rec.key, "start held", detail, true).await;
         }

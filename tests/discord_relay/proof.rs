@@ -211,6 +211,50 @@ fn catalys_threads_show_only_owner_checks_even_after_a_mode_change() {
 }
 
 #[test]
+fn taking_a_pending_proof_redacts_it_even_if_work_takes_the_thread_back() {
+    let fake = FakeDiscord::start();
+    let (mut hub, config) = category_hub(&fake);
+    hub.write_config(&config("cataly", "work"));
+    hub.start();
+    ready(&hub);
+    let thread = open(
+        &hub,
+        &fake,
+        &hub.root.join("work"),
+        "handover",
+        &json!([
+            {"kind": "command", "argv": ["printf", "hidden-output"]},
+            {"kind": "owner", "text": "confirm handover"}
+        ]),
+    );
+    submit(&hub, "handover", "hidden-note");
+    let public = card(&fake, &thread, "hidden-note");
+    let id = public["id"].as_str().unwrap();
+    assert!(contains(&public, "hidden-output"));
+    assert!(hub.stop().success());
+
+    hub.write_config(&config("work", "cataly"));
+    hub.start();
+    ready(&hub);
+    let private = fake.wait(WAIT, |f| {
+        f.bot_messages(&thread)
+            .into_iter()
+            .find(|m| m["id"] == id && contains(m, "confirm handover") && !contains(m, "hidden-"))
+    });
+    assert!(hub.stop().success());
+
+    hub.write_config(&config("cataly", "work"));
+    hub.start();
+    ready(&hub);
+    fake.press(OWNER, &thread, id, &button(&private, 0));
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let closed = card(&fake, &thread, "끝남");
+    assert_eq!(closed["id"], id);
+    assert!(!contains(&closed, "hidden-"), "{closed}");
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
     let fake = FakeDiscord::start();
     let (mut hub, work) = lane_hub(&fake, &[], "fake/primary");
