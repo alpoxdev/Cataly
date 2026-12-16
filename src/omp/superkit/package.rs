@@ -23,8 +23,9 @@ use crate::sys::release::Version;
 
 pub(super) const ARCHIVE_MAX: u64 = 8 * 1024 * 1024;
 pub(super) const LICENSE_MAX: u64 = 8 * 1024;
-// MIT notice added immediately after v0.5.4. A different licence needs a Cataly review.
-const MIT: &str = "8060cb81165c0232d36e7d6ccd0078bcee9951e35df98f80c222ec6ea645793d";
+// SHA-256 of the MIT permission, condition and warranty paragraphs as added immediately after
+// v0.5.4. Only the copyright lines above them may change; other terms need a Cataly review.
+const MIT_TERMS: &str = "f9c4c77baa3828004ee54b8a4f2db2e88ed44a6237a493965bf551fac0fcb62d";
 const UNPACKED_MAX: u64 = 64 * 1024 * 1024;
 const ENTRIES_MAX: usize = 4096;
 const POINTER_MAX: u64 = 4096;
@@ -55,6 +56,38 @@ pub(super) fn hex(text: &str, len: usize) -> bool {
 pub(super) fn version(tag: &str) -> Option<Version> {
     let v = Version::parse(tag.strip_prefix('v')?)?;
     (v.stable() && tag == format!("v{v}")).then_some(v)
+}
+
+/// The exact MIT text with one or more `Copyright (c) <year[-year]> <holder>` lines.
+fn mit(license: &[u8]) -> bool {
+    if license.len() as u64 > LICENSE_MAX {
+        return false;
+    }
+    let Some(text) = license
+        .strip_prefix(b"MIT License\n\n")
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+    else {
+        return false;
+    };
+    let Some((notices, terms)) = text.split_once("\n\n") else {
+        return false;
+    };
+    notices.split('\n').all(copyright) && sha256_hex(terms.as_bytes()) == MIT_TERMS
+}
+
+fn copyright(line: &str) -> bool {
+    let Some((years, holder)) = line
+        .strip_prefix("Copyright (c) ")
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    let year = |y: &str| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit());
+    let years = match years.split_once('-') {
+        Some((from, to)) => year(from) && year(to),
+        None => year(years),
+    };
+    years && !holder.is_empty() && holder.trim() == holder && !holder.chars().any(char::is_control)
 }
 
 fn verified_path(root: &Path, id: &str) -> Result<PathBuf, String> {
@@ -548,7 +581,7 @@ pub(super) async fn install(
     if archive.len() as u64 > ARCHIVE_MAX || sha256_hex(archive) != id {
         return Err("Superkit archive failed SHA-256 or size verification".into());
     }
-    if license.len() as u64 > LICENSE_MAX || sha256_hex(license) != MIT {
+    if !mit(license) {
         return Err("Superkit release is missing its expected MIT licence".into());
     }
     let marker = receipt(root, id, omp)?;
@@ -633,6 +666,80 @@ pub(super) async fn prove_cached(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write as _};
+
+    const TERMS: &str = "\
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the \"Software\"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+";
+
+    fn notice(copyrights: &str, terms: &str) -> Vec<u8> {
+        format!("MIT License\n\n{copyrights}\n{terms}").into_bytes()
+    }
+
+    #[test]
+    fn the_mit_licence_accepts_only_changed_copyright_lines() {
+        let first = notice("Copyright (c) 2026 omp-superkit contributors\n", TERMS);
+        let current = notice(
+            "Copyright (c) 2026 dbc-hbin\nCopyright (c) 2026 omp-superkit contributors\n",
+            TERMS,
+        );
+        // Upstream LICENSE at 24b58d4 (after v0.5.4) and at 919ab98 (v0.7.6).
+        assert_eq!(
+            sha256_hex(&first),
+            "8060cb81165c0232d36e7d6ccd0078bcee9951e35df98f80c222ec6ea645793d"
+        );
+        assert_eq!(
+            sha256_hex(&current),
+            "8b455fd5f4d6c98a8ede458cf522f28b4da4e3e4154f9046fb42e884d8e1cc7d"
+        );
+        assert!(mit(&first) && mit(&current));
+        assert!(mit(&notice(
+            "Copyright (c) 2024-2026 Ada Lovelace\n",
+            TERMS
+        )));
+
+        let refused = [
+            notice("", TERMS),
+            notice("Copyright (c) 2026 a\n\n", TERMS),
+            notice("Copyright 2026 dbc-hbin\n", TERMS),
+            notice("Copyright (c) 26 dbc-hbin\n", TERMS),
+            notice("Copyright (c) 2026 \n", TERMS),
+            notice("Copyright (c) 2026 a\nAll rights reserved.\n", TERMS),
+            notice("Copyright (c) 2026 a\n", &TERMS.replace("sell", "lend")),
+            notice(
+                "Copyright (c) 2026 a\n",
+                &format!("{TERMS}\nThe Software may not be used commercially.\n"),
+            ),
+            notice("Copyright (c) 2026 a\n", TERMS.trim_end()),
+            notice("Copyright (c) 2026 a\n", &TERMS.replace('\n', "\r\n")),
+            format!("ISC License\n\nCopyright (c) 2026 a\n\n{TERMS}").into_bytes(),
+            b"Apache License\nVersion 2.0, January 2004\n".to_vec(),
+            Vec::new(),
+        ];
+        for license in &refused {
+            assert!(!mit(license), "{}", String::from_utf8_lossy(license));
+        }
+        let holder = "a".repeat(usize::try_from(LICENSE_MAX).unwrap());
+        assert!(!mit(&notice(
+            &format!("Copyright (c) 2026 {holder}\n"),
+            TERMS
+        )));
+    }
 
     #[tokio::test]
     async fn a_non_seed_cache_cannot_activate_without_its_matching_provenance() {
