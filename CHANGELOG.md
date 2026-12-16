@@ -5,6 +5,10 @@
 - Cataly can watch an independent OMP journal paired in settings with your request, including
   one already waiting when the watch starts or its connection returns. The notice wakes
   Cataly without waiting for the next progress report. The terminal keeps the controls.
+- Managed Superkit updates work again. Since Superkit added a copyright line to its MIT
+  licence on 2026-12-12, every release after v0.5.4 was refused and the update stayed on
+  v0.5.4. Cataly now accepts the unchanged MIT terms under any copyright lines, and still
+  refuses any other licence text.
 
 ## 0.2.22 (2026-12-15)
 
