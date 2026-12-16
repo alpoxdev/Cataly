@@ -1121,11 +1121,16 @@ fn check_owner_alerts(lead: &str, urgent_deliveries: i64) {
         "wrong home room delivery count for an urgent alert"
     );
     if !lead.is_empty() {
+        // The inbox follows the event stream asynchronously. Check this alert's own
+        // identity, not just a pending count that could include startup notices.
         hub.until(WAIT, || {
             recovery::db(&hub)
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM inbox i JOIN events e ON i.identity = 'event:' || e.id \
-                     WHERE e.kind = 'work.alert' AND e.subject = 'u-1' AND e.urgent = 1 \
+                    "SELECT EXISTS (SELECT 1 FROM events e JOIN inbox i \
+                     ON i.identity = 'event:' || e.id \
+                     WHERE e.kind = 'work.alert' AND e.urgent = 1 \
+                     AND json_extract(e.fields, '$.lane') = 'u-1' \
+                     AND json_extract(e.fields, '$.what') = 'messages undelivered' \
                      AND i.target = 'lead' AND i.urgent = 1 AND i.state = 'pending')",
                     [],
                     |row| row.get::<_, bool>(0),
