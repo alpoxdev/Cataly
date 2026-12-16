@@ -127,32 +127,31 @@ impl Say {
 
     /// The files switched from `from` to `to`; a hub that answers stays on `from` (`stays`).
     pub(super) fn switched_files(self, from: &str, to: &str, stays: bool) -> String {
-        match (self.0, stays) {
-            (Language::Korean, false) => format!("cataly {from} -> {to} 전환을 마쳤습니다."),
-            (Language::Korean, true) => format!(
-                "cataly {from} -> {to} 전환을 마쳤습니다. 실행 중인 허브는 다시 시작할 때까지 {from} \
-                 버전으로 동작합니다."
-            ),
-            (Language::English, false) => format!("cataly {from} -> {to}"),
-            (Language::English, true) => {
-                format!("cataly {from} -> {to}; the running hub stays on {from} until it restarts")
-            }
-        }
+        let change = match self.0 {
+            Language::Korean => format_args!("cataly {from} -> {to} 전환을 마쳤습니다."),
+            Language::English => format_args!("cataly {from} -> {to}"),
+        };
+        self.with_running_hub(change, from, stays)
     }
 
     /// `cataly rollback --no-restart`, or a rollback with no hub running.
     pub(super) fn rolled_back_files(self, from: &str, to: &str, stays: bool) -> String {
+        let change = match self.0 {
+            Language::Korean => format_args!("cataly {from} -> {to} 되돌렸습니다."),
+            Language::English => format_args!("rolled back: cataly {from} -> {to}"),
+        };
+        self.with_running_hub(change, from, stays)
+    }
+
+    fn with_running_hub(self, change: std::fmt::Arguments<'_>, from: &str, stays: bool) -> String {
         match (self.0, stays) {
-            (Language::Korean, false) => format!("cataly {from} -> {to} 되돌렸습니다."),
-            (Language::Korean, true) => format!(
-                "cataly {from} -> {to} 되돌렸습니다. 실행 중인 허브는 다시 시작할 때까지 {from} \
-                 버전으로 동작합니다."
-            ),
-            (Language::English, false) => format!("rolled back: cataly {from} -> {to}"),
-            (Language::English, true) => format!(
-                "rolled back: cataly {from} -> {to}; the running hub stays on {from} until it \
-                 restarts"
-            ),
+            (_, false) => change.to_string(),
+            (Language::Korean, true) => {
+                format!("{change} 실행 중인 허브는 다시 시작할 때까지 {from} 버전으로 동작합니다.")
+            }
+            (Language::English, true) => {
+                format!("{change}; the running hub stays on {from} until it restarts")
+            }
         }
     }
 
