@@ -36,8 +36,8 @@ pub(crate) struct LaneSettings {
     pub(crate) cwd: Option<PathBuf>,
     /// Add the owner to a lane thread the hub creates (OJ-28).
     pub(crate) thread_member: bool,
-    /// Send non-urgent notices to the owner as well as keeping them in the event log. Urgent
-    /// notices always reach the owner, in the lane's room (else the owner's home room).
+    /// Send notices to the owner. When off, only urgent notices without a configured lead
+    /// still reach the owner. All notices stay in the event log.
     pub(crate) owner_alerts: bool,
     /// The 0.2.10 settings that kept lane text out of its threads (`post_kinds = []` or
     /// `post_raw = false`), by path. Ignored: the text posts unless the thread is Cataly's

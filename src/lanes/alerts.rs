@@ -49,8 +49,7 @@ struct Alert<'a> {
     what: &'a str,
     /// The facts behind the notice, English, for the event log.
     detail: &'a str,
-    /// A hold, a dialog waiting, a delivery in doubt: the owner hears it even with
-    /// `[lanes] owner_alerts` off.
+    /// A hold, a dialog waiting, a delivery in doubt: wake the lead when routed there.
     urgent: bool,
     /// Off for an alert about a post to the lane's thread that failed: it goes to the home room.
     thread: bool,
@@ -175,8 +174,7 @@ fn said(key: &str, what: &str) -> Said {
 }
 
 impl<R: Runtime> Lanes<R> {
-    /// A notice for the owner, in the lane's room ([`super::record::Record::room`]) when it is
-    /// urgent or `[lanes] owner_alerts` is on; otherwise kept in the event log only.
+    /// A notice for the owner or the lead, as `[work] owner_alerts` directs.
     pub(super) async fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         self.raise(key, Alert::new(what, detail, urgent)).await;
     }
@@ -193,8 +191,7 @@ impl<R: Runtime> Lanes<R> {
         self.raise(key, alert).await;
     }
 
-    /// [`Lanes::alert`] for a post to the lane's thread that failed: the owner hears it in his home
-    /// room, never in that thread.
+    /// Like [`Lanes::alert`], but any owner notice goes home, never to the failed thread.
     pub(super) async fn alert_home(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         let alert = Alert {
             thread: false,
@@ -204,8 +201,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Words and routes one alert. The home room gets it when the lane's room is unknown or its
-    /// post failed or may have failed: a doubled alert is better than a lost one. One the owner is
-    /// not told (`owner_alerts` off, not urgent) goes to the lead, so someone hears it.
+    /// post failed or may have failed. With owner alerts off, even urgent alerts go to the
+    /// lead's inbox unless no lead is configured. A sleeping lead still has an inbox.
     async fn raise(&self, key: &str, alert: Alert<'_>) {
         let config = self.cfg();
         let mut words = said(key, alert.what).into_words(config.hub.language);
@@ -220,7 +217,7 @@ impl<R: Runtime> Lanes<R> {
             words.push('\n');
             words.push_str(alert.detail);
         }
-        let tell_owner = alert.urgent || config.lanes.owner_alerts;
+        let tell_owner = config.lanes.owner_alerts || (alert.urgent && config.lead.is_none());
         let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)
             .with("lane", key)
             .with("what", alert.what)
@@ -570,8 +567,7 @@ mod tests {
         assert_eq!(event.body.as_deref(), Some("Waiting on the deploy window."));
     }
 
-    /// `[lanes] owner_alerts = false` keeps non-urgent notices from the owner and marks them for
-    /// the lead instead; urgent ones still reach the owner's room.
+    /// With no lead configured, urgent notices still reach the owner.
     #[tokio::test]
     async fn owner_alerts_off_sends_non_urgent_alerts_to_the_lead() {
         let off = "[hub]\nlanguage = \"en\"\n[lanes]\nowner_alerts = false\n";
@@ -590,6 +586,54 @@ mod tests {
         let urgent = rig.event();
         assert_eq!(urgent.destinations, NOWHERE);
         assert_eq!(to(&urgent).as_deref(), Some("owner"));
+    }
+
+    #[tokio::test]
+    async fn owner_alerts_route_by_configuration_not_lead_liveness() {
+        // owner_alerts, lead configured, recipients for [ordinary, urgent].
+        let cases = [
+            (true, true, ["owner", "owner"]),
+            (true, false, ["owner", "owner"]),
+            (false, true, ["lead", "lead"]),
+            (false, false, ["lead", "owner"]),
+        ];
+        for (on, configured, recipients) in cases.into_iter().chain(cases.into_iter().rev()) {
+            let mut config = format!("[work]\nowner_alerts = {on}\n");
+            if configured {
+                config.push_str("[cataly]\nmodel = \"fake/chat\"\nautostart = false\n");
+            }
+            let (rig, _keep) = lane(
+                "alert-route",
+                &config,
+                Some(THREAD),
+                None,
+                Posted::Confirmed,
+            )
+            .await;
+            let inputs = [(false, false), (false, true), (true, false), (true, true)];
+            for (urgent, home) in inputs.into_iter().chain(inputs.into_iter().rev()) {
+                rig.emitted.lock().unwrap().clear();
+                rig.fake.posts.lock().unwrap().clear();
+                if home {
+                    rig.lanes
+                        .alert_home("a-1", "post failed", "why", urgent)
+                        .await;
+                } else {
+                    rig.lanes.alert("a-1", "start held", "why", urgent).await;
+                }
+                let event = rig.event();
+                let to = crate::jobs::event::field(event.fields.as_deref(), "to");
+                let expected = recipients[usize::from(urgent)];
+                assert_eq!(to.as_deref(), Some(expected));
+                assert_eq!(event.urgent, urgent);
+                assert_eq!(rig.posts().len(), usize::from(expected == "owner" && !home));
+                if expected == "owner" && home {
+                    assert_eq!(event.destinations, [HOME_DESTINATION]);
+                } else {
+                    assert_eq!(event.destinations, NOWHERE);
+                }
+            }
+        }
     }
 
     /// The owner reads plain words in his language; the facts stay in the event log.
