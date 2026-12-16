@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The hub replaces recurring notices and enforces the inbox limit without scanning
+  a week of finished messages.
 - Managed Superkit updates accept translated top-level READMEs, including the Chinese
   README added in v0.7.6, after matching their contents to the pinned commit.
 
