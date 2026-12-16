@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use super::{ChannelRef, Rest, Sent, Snowflake, Upload};
 use crate::config::Config;
 use crate::lanes::attach::File;
-use crate::lanes::{BoxFut, NewThread, Posted, ThreadStatus, Threads};
+use crate::lanes::{BoxFut, Category, NewThread, Posted, ThreadStatus, Threads};
 use crate::relay::http::Kind;
 
 /// The status words earlier versions put in front of a lane thread's title; the next status change
@@ -38,7 +38,7 @@ pub(crate) struct DiscordThreads {
     rest: MakeRest,
     found: Mutex<Option<Found>>,
     /// Room -> until when its category is used without reading it again, and the category.
-    categories: Mutex<HashMap<Snowflake, (Instant, Option<Snowflake>)>>,
+    categories: Mutex<HashMap<Snowflake, (Instant, Category)>>,
 }
 
 /// The work-session forum found for one server and list of watched channels.
@@ -250,9 +250,11 @@ impl DiscordThreads {
     }
 
     /// [`Threads::category`]: read from Discord at most every [`CATEGORY_FRESH`]. A failed read
-    /// keeps the category read before, else gives `None`, for [`CATEGORY_RETRY`].
-    async fn category_now(&self, room: &str) -> Option<Snowflake> {
-        let room = Snowflake::parse(room)?;
+    /// keeps the last answer, or `Unresolved` on a cold cache, for [`CATEGORY_RETRY`].
+    async fn category_now(&self, room: &str) -> Category {
+        let Some(room) = Snowflake::parse(room) else {
+            return Category::Unresolved;
+        };
         let kept = self
             .categories
             .lock()
@@ -270,7 +272,7 @@ impl DiscordThreads {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (found, fresh) = if let Ok(found) = result {
-            (found, CATEGORY_FRESH)
+            (Category::Known(found), CATEGORY_FRESH)
         } else {
             // Another lookup may have refreshed the category while ours was in flight.
             let current = categories.get(&room).copied();
@@ -279,7 +281,10 @@ impl DiscordThreads {
             {
                 return category;
             }
-            (current.and_then(|(_, category)| category), CATEGORY_RETRY)
+            (
+                current.map_or(Category::Unresolved, |(_, category)| category),
+                CATEGORY_RETRY,
+            )
         };
         if categories.len() >= CATEGORIES_MAX && !categories.contains_key(&room) {
             categories.clear();
@@ -291,20 +296,27 @@ impl DiscordThreads {
     /// The category of `room`'s channel: a thread's parent's parent, else the channel's parent.
     async fn read_category(&self, room: Snowflake) -> Result<Option<Snowflake>, String> {
         let (rest, _) = self.client()?;
-        let parent = |v: &Value| {
-            v.get("parent_id")
-                .and_then(Value::as_str)
+        let parent = |v: &Value| match v.get("parent_id") {
+            None | Some(Value::Null) => Ok(None),
+            Some(id) => id
+                .as_str()
                 .and_then(Snowflake::parse)
+                .map(Some)
+                .ok_or_else(|| "invalid Discord parent ID".to_string()),
         };
         let channel = rest.channel(room).await.map_err(|e| e.why)?;
-        if !matches!(channel.get("type").and_then(Value::as_u64), Some(10..=12)) {
-            return Ok(parent(&channel));
-        }
-        let Some(container) = parent(&channel) else {
-            return Ok(None);
+        let Some(kind) = channel.get("type").and_then(Value::as_u64) else {
+            return Err("missing Discord channel type".into());
         };
+        if !matches!(kind, 10..=12) {
+            return parent(&channel);
+        }
+        let container = parent(&channel)?.ok_or("missing Discord thread parent")?;
         let container = rest.channel(container).await.map_err(|e| e.why)?;
-        Ok(parent(&container))
+        if container.get("type").and_then(Value::as_u64).is_none() {
+            return Err("missing Discord parent channel type".into());
+        }
+        parent(&container)
     }
 
     fn client(&self) -> Result<(Arc<Rest>, Arc<Config>), String> {
@@ -647,7 +659,7 @@ impl Threads for DiscordThreads {
         Box::pin(self.create_now(room, message, title, alone))
     }
 
-    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Option<Snowflake>> {
+    fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category> {
         Box::pin(self.category_now(room))
     }
 }
@@ -735,11 +747,23 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(threads.category("50").await, Snowflake::parse("7"));
-        assert_eq!(threads.category("50").await, Snowflake::parse("7"));
-        assert_eq!(threads.category("11").await, Snowflake::parse("8"));
-        assert_eq!(threads.category("12").await, None);
-        assert_eq!(threads.category("51").await, Snowflake::parse("6"));
+        assert_eq!(
+            threads.category("50").await,
+            Category::Known(Snowflake::parse("7"))
+        );
+        assert_eq!(
+            threads.category("50").await,
+            Category::Known(Snowflake::parse("7"))
+        );
+        assert_eq!(
+            threads.category("11").await,
+            Category::Known(Snowflake::parse("8"))
+        );
+        assert_eq!(threads.category("12").await, Category::Known(None));
+        assert_eq!(
+            threads.category("51").await,
+            Category::Known(Snowflake::parse("6"))
+        );
         let read: Vec<String> = requests(&seen)
             .into_iter()
             .map(|(line, _)| line.split(' ').nth(1).unwrap_or("").to_string())
@@ -749,6 +773,34 @@ mod tests {
             .map(|path| path.rsplit('/').next().unwrap_or(""))
             .collect();
         assert_eq!(ends, ["50", "10", "11", "12", "51", "15"], "{read:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cold_category_failure_expires_and_a_later_failure_keeps_the_answer() {
+        let (threads, seen) = rig(
+            &["10"],
+            Some("9"),
+            &[
+                json!({ "id": "50", "type": 11 }),
+                json!({ "id": "50", "type": 11, "parent_id": "10" }),
+                json!({ "id": "10", "type": 0, "parent_id": "7" }),
+                json!({ "id": "50", "type": 11, "parent_id": "invalid" }),
+            ],
+        )
+        .await;
+        let expire = || {
+            let mut cache = threads.categories.lock().unwrap();
+            cache.get_mut(&Snowflake::parse("50").unwrap()).unwrap().0 = Instant::now();
+        };
+        assert_eq!(threads.category("50").await, Category::Unresolved);
+        assert_eq!(threads.category("50").await, Category::Unresolved);
+        assert_eq!(requests(&seen).len(), 1);
+        expire();
+        let known = Category::Known(Snowflake::parse("7"));
+        assert_eq!(threads.category("50").await, known);
+        expire();
+        assert_eq!(threads.category("50").await, known);
+        assert_eq!(requests(&seen).len(), 4);
     }
 
     /// The status `status` set on the thread 50; returns the outcome and the requests.

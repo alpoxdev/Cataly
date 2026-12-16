@@ -111,6 +111,88 @@ fn category_hub(fake: &FakeDiscord) -> (TestHub, impl Fn(&str, &str) -> String) 
 }
 
 #[test]
+fn a_cold_category_failure_keeps_proof_private_until_and_after_recovery() {
+    let fake = FakeDiscord::start();
+    let (mut hub, config) = category_hub(&fake);
+    let work = hub.root.join("work");
+    hub.write_config(&config("work", "cataly"));
+    hub.start();
+    ready(&hub);
+    let path = format!("/channels/{CH}");
+    fake.fail_reads(&path, 403);
+    let pass = open(
+        &hub,
+        &fake,
+        &work,
+        "pass",
+        &json!([
+            { "kind": "command", "argv": ["true"] }
+        ]),
+    );
+    submit(&hub, "pass", "private result");
+    hub.until(WAIT, || {
+        (lane_status(&hub, "pass")["state"] == "closed").then_some(())
+    });
+    let review = open(
+        &hub,
+        &fake,
+        &work,
+        "review",
+        &json!([
+            { "kind": "command", "argv": ["printf", "private-output"] },
+            { "kind": "owner", "text": "check the image" }
+        ]),
+    );
+    submit(&hub, "review", &"private note ".repeat(200));
+    let first = card(&fake, &review, "check the image");
+    assert!(contains(&first, "통과 command printf"), "{first}");
+    assert!(!contains(&first, "private"), "{first}");
+    let id = first["id"].as_str().unwrap();
+    let finish = button(&first, 0);
+    assert!(hub.stop().success());
+
+    // Restart with successful reads and a confirmed absence of a category. The old
+    // review stays private, while a fresh submission follows the global work mode.
+    fake.allow_reads(&path);
+    fake.channel(CH, 0, None);
+    hub.start();
+    ready(&hub);
+    fake.press(OWNER, &review, id, &finish);
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    let closed = card(&fake, &review, "끝남");
+    assert_eq!(closed["id"], id);
+    assert!(!contains(&closed, "private"), "{closed}");
+    let fresh = open(
+        &hub,
+        &fake,
+        &work,
+        "fresh",
+        &json!([
+            { "kind": "command", "argv": ["printf", "public-output"] }
+        ]),
+    );
+    submit(&hub, "fresh", "public note");
+    let visible = card(&fake, &fresh, "public note");
+    assert!(contains(&visible, "public-output"), "{visible}");
+    assert!(hub.stop().success());
+    assert_eq!(creates(&fake, &pass, "제출 증명"), 0);
+    assert_eq!(creates(&fake, &review, "제출 증명"), 1);
+    assert_eq!(creates(&fake, &fresh, "제출 증명"), 1);
+    for request in fake
+        .creates()
+        .iter()
+        .filter(|r| contains(&r.body, "check the image"))
+        .chain(
+            fake.calls("PATCH", &format!("/channels/{review}/messages/{id}"))
+                .iter(),
+        )
+    {
+        assert!(!contains(&request.body, "private"), "{}", request.body);
+        assert_eq!(request.files, Vec::<(String, usize)>::new());
+    }
+}
+
+#[test]
 fn catalys_threads_show_only_owner_checks_even_after_a_mode_change() {
     let fake = FakeDiscord::start();
     let (mut hub, config) = category_hub(&fake);

@@ -213,7 +213,7 @@ impl<R: Runtime> Lanes<R> {
         if !self.cfg().answers_by_work() {
             return Ok(None);
         }
-        let Some(category) = self.env.threads.category(room).await else {
+        let super::Category::Known(Some(category)) = self.env.threads.category(room).await else {
             return Ok(None);
         };
         // A config reload can finish during the Discord lookup.
