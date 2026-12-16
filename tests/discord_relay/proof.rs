@@ -90,6 +90,126 @@ fn command_proof_results_are_posted_in_the_threads_without_owner_actions() {
     assert!(hub.stop().success());
 }
 
+fn category_hub(fake: &FakeDiscord) -> (TestHub, impl Fn(&str, &str) -> String) {
+    let hub = super::relay_hub(fake, &[], "");
+    let work = hub.root.join("work");
+    let category = now_id().to_string();
+    fake.channel(CH, 0, Some(&category));
+    let base = std::fs::read_to_string(hub.config_path()).unwrap();
+    let config = move |global: &str, local: &str| {
+        let base = base.replace(
+            "[lead]\n",
+            &format!("[lead]\nlane_threads = \"{global}\"\n"),
+        );
+        format!(
+            "{base}[lead.categories.{category}]\nwork_threads = \"{local}\"\n\
+                 [lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
+            work.display()
+        )
+    };
+    (hub, config)
+}
+
+#[test]
+fn catalys_threads_show_only_owner_checks_even_after_a_mode_change() {
+    let fake = FakeDiscord::start();
+    let (mut hub, config) = category_hub(&fake);
+    let work = hub.root.join("work");
+    hub.write_config(&config("work", "cataly"));
+    hub.start();
+    ready(&hub);
+    let mut hidden = Vec::new();
+    for (key, program, state) in [("good", "true", "closed"), ("bad", "false", "rejected")] {
+        hidden.push(open(
+            &hub,
+            &fake,
+            &work,
+            key,
+            &json!([{ "kind": "command", "argv": [program] }]),
+        ));
+        submit(&hub, key, "private note");
+        hub.until(WAIT, || {
+            (lane_status(&hub, key)["state"] == state).then_some(())
+        });
+    }
+    let thread = open(
+        &hub,
+        &fake,
+        &work,
+        "review",
+        &json!([
+            { "kind": "command", "argv": ["printf", "private-output"] },
+            { "kind": "owner", "text": "inspect the image" }
+        ]),
+    );
+    submit(&hub, "review", &"private note ".repeat(200));
+    let first = card(&fake, &thread, "inspect the image");
+    assert!(contains(&first, "통과 command printf"), "{first}");
+    assert!(!contains(&first, "private"), "{first}");
+    let id = first["id"].as_str().unwrap();
+    let path = format!("/channels/{thread}/messages/{id}");
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind = 'work.submitted' \
+             AND json_extract(fields, '$.proof') LIKE '%private-output%private note%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (count == 1).then_some(())
+    });
+    drop(db);
+    assert!(hub.stop().success());
+
+    hub.write_config(&config("cataly", "work"));
+    hub.start();
+    ready(&hub);
+    fake.press(OWNER, &thread, id, &button(&first, 0));
+    assert_eq!(callback(&fake, 0).body["type"], 6);
+    card(&fake, &thread, "끝남");
+    assert_eq!(creates(&fake, &thread, "inspect the image"), 1);
+    for request in fake
+        .creates()
+        .iter()
+        .filter(|r| contains(&r.body, "inspect the image"))
+        .chain(fake.calls("PATCH", &path).iter())
+    {
+        assert!(!contains(&request.body, "private"), "{}", request.body);
+        assert_eq!(request.files, Vec::<(String, usize)>::new());
+    }
+    let ordinary = open(
+        &hub,
+        &fake,
+        &work,
+        "ordinary",
+        &json!([{ "kind": "owner", "text": "review the summary" }]),
+    );
+    submit(&hub, "ordinary", "ordinary note");
+    let full = card(&fake, &ordinary, "ordinary note");
+    assert!(hub.stop().success());
+
+    // A card that started in work mode also follows the current policy when edited.
+    hub.write_config(&config("work", "cataly"));
+    hub.start();
+    ready(&hub);
+    let id = full["id"].as_str().unwrap();
+    fake.press(OWNER, &ordinary, id, &button(&full, 0));
+    assert_eq!(callback(&fake, 1).body["type"], 6);
+    let closed = card(&fake, &ordinary, "끝남");
+    assert_eq!(closed["id"], id);
+    assert!(!contains(&closed, "ordinary note"), "{closed}");
+    assert!(hub.stop().success());
+    for room in hidden {
+        assert_eq!(creates(&fake, &room, "제출 증명"), 0);
+    }
+}
+
 #[test]
 fn the_same_review_buttons_work_only_for_the_owner_after_restart() {
     let fake = FakeDiscord::start();

@@ -1405,6 +1405,39 @@ fn reopen_after_proof(hub: &TestHub) {
     hub.fixture("omp", "release", None);
 }
 
+/// The command passes but leaves tracked changes after the first check for unsent work.
+/// With no result card, Cataly needs both the pass and the subsequent return.
+#[test]
+fn quiet_proof_reports_a_return_before_close_to_cataly() {
+    let (mut hub, work) =
+        lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
+    git(&work, &["init", "-q"]);
+    std::fs::write(work.join("change"), "new work").unwrap();
+    start(&mut hub);
+    open(
+        &hub,
+        "changed",
+        &json!({ "checks": [{ "kind": "command", "argv": ["git", "add", "change"] }] }),
+    );
+    lane(&hub, "submit", &json!({ "key": "changed" })).unwrap();
+    hub.until(WAIT, || {
+        (record(&hub, "changed")["state"] == "rejected").then_some(())
+    });
+    let db = recovery::db(&hub);
+    let mut query = db
+        .prepare("SELECT json_extract(fields, '$.proof') FROM events WHERE kind = 'work.submitted' ORDER BY id")
+        .unwrap();
+    let proofs: Vec<String> = query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(proofs.len(), 2, "{proofs:?}");
+    assert!(proofs[0].contains("pass command git"), "{proofs:?}");
+    assert!(proofs[1].contains("fail unsent work"), "{proofs:?}");
+    hub.stop();
+}
+
 /// Failed proof and unsent work go back to the session; passing proof closes automatically.
 /// A crash after the close intent resumes the close from its step.
 #[test]
