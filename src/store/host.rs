@@ -593,13 +593,15 @@ const RETIRE_LATEST: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?3 
 // Each (target, state) range in inbox_open is ordered by id. Merge the two disjoint
 // addresses before the offset: ordinary and managed work share one cap.
 // With IS, SQLite can seek to 'pending' without rebuilding the IN list in each arm.
+// Both addresses already bind as text. Cast the parameters, not the indexed column:
+// bare parameters make bundled SQLite recompile the cached merge on every rebind.
 const RETIRE_OVERFLOW: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?3 WHERE id IN ( \
     WITH eligible AS NOT MATERIALIZED ( \
         SELECT id, target FROM inbox WHERE owner = 0 \
         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
         AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4)) \
-    SELECT id FROM eligible WHERE target = ?1 \
-    UNION ALL SELECT id FROM eligible WHERE target = ?5 \
+    SELECT id FROM eligible WHERE target = CAST(?1 AS TEXT) \
+    UNION ALL SELECT id FROM eligible WHERE target = CAST(?5 AS TEXT) \
     ORDER BY id DESC LIMIT -1 OFFSET ?2)";
 
 pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
@@ -1123,9 +1125,12 @@ mod tests {
             .query_map([], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(retired, [3, 4]);
+        // A cache hit alone does not guarantee that SQLite reused the compiled plan.
+        assert!(matches!(super::admit(&tx, &note, 2)?, Admitted::Stored(_)));
         for sql in [RETIRE_LATEST, RETIRE_OVERFLOW] {
             let stmt = tx.prepare_cached(sql)?;
-            assert!(stmt.get_status(StatementStatus::VmStep) > 0);
+            assert_eq!(stmt.get_status(StatementStatus::Run), 2);
+            assert_eq!(stmt.get_status(StatementStatus::RePrepare), 0);
             assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
             assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
         }
