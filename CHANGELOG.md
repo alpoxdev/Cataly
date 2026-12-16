@@ -12,6 +12,8 @@
   Incomplete local releases now explain how to get the signed installer.
 - Managed Superkit updates accept translated top-level READMEs, including the Chinese
   README added in v0.7.6, after matching their contents to the pinned commit.
+- When several requests arrive in one batch, Cataly finds which one gets the final reply
+  without rereading the rest of the batch for each candidate.
 
 ## 0.2.23 (2026-12-16)
 
