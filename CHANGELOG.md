@@ -14,6 +14,14 @@
   README added in v0.7.6, after matching their contents to the pinned commit.
 - When several requests arrive in one batch, Cataly finds which one gets the final reply
   without rereading the rest of the batch for each candidate.
+- Backups scan files for secret-shaped strings faster. Without custom patterns, the
+  hub no longer makes a text copy of binary files during the scan.
+- The hub replaces recurring notices and enforces the inbox limit without scanning
+  a week of finished messages.
+- With `owner_alerts = false`, urgent work alerts go to Cataly when it is configured,
+  even if stopped. Otherwise urgent alerts still reach the owner directly.
+- In threads handled by Cataly, check outputs and submission notes go to Cataly instead
+  of the thread. Checks that need the owner's decision keep their confirmation buttons.
 
 ## 0.2.23 (2026-12-16)
 
