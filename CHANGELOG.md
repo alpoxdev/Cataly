@@ -4,8 +4,10 @@
 
 ## 0.2.23 (2026-12-16)
 
-- OMP 19.6.1 is now the newest release verified on all five targets. The minimum
+- The tested OMP version in Cataly's health report advances to 19.6.1. The minimum
   remains 19.1.1.
+- The hub uses a smaller database cache during startup. Sharing how it starts
+  background tasks also reduces the size of the executable.
 - The event router reads pending destinations in order without scanning past completed
   deliveries. Restart recovery skips settled job runs and deliveries too.
 - Cataly can watch an independent OMP journal paired in settings with your request, including
