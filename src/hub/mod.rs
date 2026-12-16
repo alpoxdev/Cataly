@@ -880,7 +880,7 @@ fn sessions(
     let lead = Lead::new(LeadEnv {
         config: config.clone(),
         omp: Arc::clone(omp),
-        bridge_link: Arc::new(crate::omp::extension::check),
+        bridge_link: Arc::new(crate::omp::extension::check_for_start),
         events: Arc::clone(&events),
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
@@ -1077,7 +1077,7 @@ fn lanes(
         events: Arc::clone(events),
         event_stream: jobs.stream().clone(),
         make: runtime(paths, agent_start, links, store),
-        bridge_link: Arc::new(crate::omp::extension::check),
+        bridge_link: Arc::new(crate::omp::extension::check_for_start),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),
         threads: Arc::new(crate::relay::discord::threads::DiscordThreads::new(

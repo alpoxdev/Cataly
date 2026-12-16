@@ -409,12 +409,26 @@ fn check_root(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads at most `cap` bytes of a small file; larger is an error naming it.
+/// Reads a bounded release manifest or signature before trusting any asset names.
 fn read_small(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     let name = path.display();
     let mut bytes = Vec::new();
     fs::File::open(path)
-        .map_err(|e| format!("{name}: {e}"))?
+        .map_err(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return format!("{name}: {e}");
+            }
+            let setup = if cfg!(windows) {
+                "Run cataly-windows-x64-setup.exe from GitHub Releases, or "
+            } else {
+                "Run install.sh, or "
+            };
+            format!(
+                "{name}: {e}. {setup}point --from at a complete signed release folder: \
+                 {SUMS}, {SIGNATURE}, cataly-<version>-{TARGET} and cataly-<version>.ts \
+                 from the same release. The executable alone is not enough."
+            )
+        })?
         .take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{name}: {e}"))?;
@@ -624,7 +638,8 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    check_links, create_links, preflight_extension, remove_all, sync_runtime,
+    check_install_links, check_links, create_links, preflight_extension, remove_all,
+    repair_current, sync_runtime,
 };
 
 /// Creates the links that are missing (first install). The extension folder is created 0700 when
@@ -952,23 +967,36 @@ pub(crate) struct Problem {
     pub(crate) repair: String,
 }
 
-/// Checks the links and the current version's files; only the records and the runtime (a copy of
-/// the current binary, made once that binary checks) are repaired.
+fn inspect_current(layout: &Layout) -> Result<String, Problem> {
+    #[cfg(windows)]
+    let active = windows::current(layout).map_err(|what| Problem {
+        path: layout.current().display().to_string(),
+        what,
+        repair: "rerun Cataly Setup; keep CatalyData".into(),
+    })?;
+    #[cfg(unix)]
+    let active = layout.current_version();
+    active.ok_or_else(|| {
+        let tool = if cfg!(windows) {
+            "Cataly Setup"
+        } else {
+            "install.sh"
+        };
+        Problem {
+            path: layout.current().display().to_string(),
+            what: "no version is active".into(),
+            repair: format!("install with {tool} or `cataly install --from <folder>`"),
+        }
+    })
+}
+
+/// Checks the links and the current version's files; repairs records and verified runtime copies.
 pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
     let mut problems = Vec::new();
     let mut repaired = Vec::new();
-    let Some(current) = layout.current_version() else {
-        problems.push(Problem {
-            path: layout.current().display().to_string(),
-            what: "no version is active".into(),
-            repair: if cfg!(windows) {
-                "install with install.ps1 or `cataly install --from <folder>`"
-            } else {
-                "install with install.sh or `cataly install --from <folder>`"
-            }
-            .into(),
-        });
-        return (repaired, problems);
+    let current = match inspect_current(layout) {
+        Ok(version) => version,
+        Err(problem) => return (repaired, vec![problem]),
     };
     match settle_records(layout, None) {
         Ok(changed) => repaired.extend(changed),

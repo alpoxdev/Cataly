@@ -16,8 +16,8 @@ use super::{
     fresh_staging, running_exe, verify_files,
 };
 use crate::sys::fs::{
-    check_private_dir, create_atomic, create_private, open_checked_private, read_private,
-    write_atomic,
+    canonical_private_directory, check_private_dir, create_atomic, create_private,
+    open_checked_private, pin_workspace_dir, read_private, write_atomic,
 };
 use crate::sys::lock::{self, LockOutcome};
 use crate::sys::release::{self, BINARY_MAX, EXTENSION_MAX, TARGET};
@@ -110,9 +110,16 @@ fn entries(layout: &Layout) -> Result<Option<Entries>, String> {
         .transpose()
 }
 
+fn pointer_conflict(layout: &Layout, why: impl std::fmt::Display) -> String {
+    format!(
+        "{why}; {} must be a private version file. Run Cataly Setup. If still blocked, inspect and move only `current` outside the program folder, then rerun Setup. Keep CatalyData.",
+        layout.current().display()
+    )
+}
+
 pub(super) fn current(layout: &Layout) -> Result<Option<String>, String> {
     read_private(&layout.current(), 1024)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| pointer_conflict(layout, e))?
         .map(|bytes| {
             let version = String::from_utf8(bytes).map_err(|e| e.to_string())?;
             if release::Version::parse(&version).is_none() {
@@ -127,6 +134,11 @@ pub(super) fn current(layout: &Layout) -> Result<Option<String>, String> {
 }
 
 pub(super) fn ensure_active_layout(layout: &Layout) -> Result<(), String> {
+    ensure_not_retiring(layout)?;
+    current(layout).map(drop)
+}
+
+fn ensure_not_retiring(layout: &Layout) -> Result<(), String> {
     if read_private(&layout.root.join(RETIRING), 256)
         .map_err(|e| e.to_string())?
         .is_some()
@@ -136,12 +148,12 @@ pub(super) fn ensure_active_layout(layout: &Layout) -> Result<(), String> {
             layout.root.display()
         ));
     }
-    current(layout).map(drop)
+    Ok(())
 }
 
-/// Only claim an empty folder (or a lock previously created by an install command). The receipt
-/// is durable before staging so a crash cannot turn an interrupted install into a foreign folder.
-fn native_root(layout: &Layout) -> Result<bool, String> {
+/// The only extra entry a fresh install may encounter is a checked empty `current` directory.
+/// Write the receipt before staging so an interrupted install is still identifiable.
+fn native_root(layout: &Layout, empty_current: bool) -> Result<bool, String> {
     let path = layout.root.join(NATIVE_ROOT);
     match read_private(&path, 256).map_err(|e| e.to_string())? {
         Some(bytes) if bytes == NATIVE_MAGIC => return Ok(true),
@@ -162,6 +174,7 @@ fn native_root(layout: &Layout) -> Result<bool, String> {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         if name != "lock"
+            && !(empty_current && name == "current")
             && !name
                 .to_str()
                 .is_some_and(|name| atomic_temp(NATIVE_ROOT, name))
@@ -190,9 +203,34 @@ fn atomic_temp(target: &str, name: &str) -> bool {
         })
 }
 
+/// Pin the actual directory while listing it. A link, junction, shared directory or file
+/// cannot qualify. A nonempty copy must also match a release before it can be moved.
+fn current_folder(layout: &Layout) -> Result<(fs::File, bool), String> {
+    let path = canonical_private_directory(&layout.current()).map_err(|e| e.to_string())?;
+    let pin = pin_workspace_dir(&path, false).map_err(|e| e.to_string())?;
+    let mut empty = true;
+    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if name != BINARY && name != EXTENSION {
+            return Err("the folder contains unrelated files".into());
+        }
+        empty = false;
+    }
+    Ok((pin, empty))
+}
+
+fn install_root(layout: &Layout) -> Result<bool, String> {
+    ensure_not_retiring(layout)?;
+    if let Err(problem) = current(layout) {
+        let (_pin, empty) =
+            current_folder(layout).map_err(|reason| format!("{problem} ({reason})"))?;
+        return native_root(layout, empty).map_err(|reason| pointer_conflict(layout, reason));
+    }
+    native_root(layout, false)
+}
+
 pub(super) fn claim_native_root(layout: &Layout) -> Result<(), String> {
-    ensure_active_layout(layout)?;
-    if !native_root(layout)? {
+    if !install_root(layout)? {
         create_atomic(&layout.root.join(NATIVE_ROOT), NATIVE_MAGIC).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -251,9 +289,20 @@ fn owns_extension(layout: &Layout, hash: &str) -> bool {
         .any(|r| r.extension_sha256 == hash)
 }
 
+/// Only the signed installer can repair an obstructed pointer. Hub, service and rollback
+/// callers still require the ordinary pointer checks.
+pub(crate) fn check_install_links(layout: &Layout) -> Result<(), String> {
+    install_root(layout)?;
+    check_entrypoints(layout)
+}
+
 pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
     ensure_active_layout(layout)?;
-    native_root(layout)?;
+    native_root(layout, false)?;
+    check_entrypoints(layout)
+}
+
+fn check_entrypoints(layout: &Layout) -> Result<(), String> {
     match entries(layout)? {
         None => {
             absent(&layout.command)?;
@@ -273,6 +322,84 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Under the install lock, after signature and payload checks. Never let a lost pointer turn
+/// an update into a first install, bypassing version, OMP and store compatibility checks.
+pub(crate) fn repair_current(
+    layout: &Layout,
+    candidate: &Record,
+) -> Result<Option<PathBuf>, String> {
+    let Err(problem) = current(layout) else {
+        return Ok(None);
+    };
+    let (pin, empty) = current_folder(layout).map_err(|_| problem)?;
+    let records = layout.read_records();
+    let mut selected = records.iter().filter(|r| r.role == "current");
+    let old = match (
+        selected.next(),
+        selected.next(),
+        entries(layout)?,
+        records.as_slice(),
+    ) {
+        (Some(active), None, Some(_), _) => Some(active),
+        (None, None, None, _) => None,
+        // A crash after publishing the facade but before settling the first install leaves
+        // one kept record. Reinstalling that exact signed release can finish activation.
+        (None, None, Some(_), [r]) if r.role == "kept" && r.version == candidate.version => Some(r),
+        _ => return Err(pointer_conflict(layout, "no unambiguous active release")),
+    };
+    if let Some(old) = old {
+        if old.target != TARGET
+            || release::Version::parse(&candidate.version) < release::Version::parse(&old.version)
+            || (old.version == candidate.version
+                && (old.binary_sha256 != candidate.binary_sha256
+                    || old.extension_sha256 != candidate.extension_sha256))
+        {
+            return Err(pointer_conflict(
+                layout,
+                "the release does not match this installation",
+            ));
+        }
+        verify_files(layout, old)?;
+    }
+    let path = layout.current();
+    if !empty {
+        let binary = hash_if_present(&path.join(BINARY), BINARY_MAX)
+            .map_err(|e| pointer_conflict(layout, e))?;
+        let bridge = hash_if_present(&path.join(EXTENSION), EXTENSION_MAX)
+            .map_err(|e| pointer_conflict(layout, e))?;
+        if !records.iter().chain([candidate]).any(|r| {
+            r.target == TARGET
+                && binary.as_ref() == Some(&r.binary_sha256)
+                && bridge.as_ref() == Some(&r.extension_sha256)
+        }) {
+            return Err(pointer_conflict(
+                layout,
+                "the folder is not a known Cataly release",
+            ));
+        }
+    }
+    // Keep the original outside the tree that a later uninstall retires. Neither rename can
+    // replace another entry, and publishing a missing pointer must not overwrite a new file.
+    let backup = layout.root.with_file_name(format!(
+        "Cataly-current-backup-{}",
+        crate::sys::unique_stem()
+    ));
+    drop(pin);
+    atomicwrites::move_atomic(&path, &backup).map_err(|e| pointer_conflict(layout, e))?;
+    if let Some(old) = old
+        && let Err(error) = create_atomic(&path, old.version.as_bytes())
+    {
+        atomicwrites::move_atomic(&backup, &path).map_err(|e| {
+            format!(
+                "{error}; original folder saved at {}: {e}",
+                backup.display()
+            )
+        })?;
+        return Err(error.to_string());
+    }
+    Ok(Some(backup))
 }
 
 /// Confirm the bridge parent can host an owner-only sibling before asking a live hub to stop.
@@ -544,9 +671,10 @@ pub(crate) fn dispatch_windows_entrypoint() -> Option<ExitCode> {
 /// process retire the folder as soon as those images exit. It is safe to retry; a new install
 /// cannot proceed while the tombstone exists, and deletion targets a unique retired folder.
 pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
-    if !native_root(layout)? {
+    if !native_root(layout, false)? {
         return Err("no native installation was found".into());
     }
+    current(layout)?;
     let e = entries(layout)?.ok_or("no native installation was found")?;
     // A user-supplied prefix never authorizes recursive deletion of a folder holding
     // unrelated files. The receipt owns only these program entries and our atomic temporaries.

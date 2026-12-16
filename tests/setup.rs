@@ -1784,7 +1784,11 @@ fn setup_posts_one_greeting_and_panel_when_the_hub_starts_later() {
 
     let held = fake.hold_create(LEAD);
     hub.start();
-    assert_greeting(&fake, LEAD, "설정 완료, 여기에 말하면 됩니다");
+    assert_greeting(
+        &fake,
+        LEAD,
+        "Discord 연결 완료. 채팅이 준비되면 이 방에서 대화하세요.",
+    );
     fake.wait(Duration::from_secs(10), |f| {
         f.bot_messages(OPS)
             .iter()
@@ -1874,7 +1878,11 @@ fn confirmed_setup_greets_the_configured_home_of_a_running_hub_without_a_config_
     assert!(ok, "{stderr}");
     assert_eq!(done["applied"], true);
     assert_eq!(read(&hub.config_path()), before);
-    assert_greeting(&fake, home, "Setup complete. You can talk to me here.");
+    assert_greeting(
+        &fake,
+        home,
+        "Discord connected. When chat is ready, send messages here.",
+    );
     assert!(
         fake.bot_messages(LEAD).is_empty(),
         "home beats the channel name"

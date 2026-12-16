@@ -237,6 +237,36 @@ fn install_reinstall_and_refusals() {
     );
 }
 
+#[test]
+fn install_from_an_incomplete_release_explains_the_signed_folder() {
+    let hub = sandbox("");
+    let assets = hub.root.join("manual download");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(assets.join("cataly_new.exe"), b"not a release").unwrap();
+    for missing in ["SHA256SUMS", "SHA256SUMS.sig"] {
+        if missing == "SHA256SUMS.sig" {
+            std::fs::write(assets.join("SHA256SUMS"), b"unverified").unwrap();
+        }
+        let out = run(
+            &hub,
+            BIN.as_ref(),
+            &["install", "--from", assets.to_str().unwrap()],
+        );
+        assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+        let error = String::from_utf8_lossy(&out.stderr);
+        for expected in [
+            &assets.join(missing).display().to_string(),
+            "--from",
+            "SHA256SUMS.sig",
+            &format!("cataly-<version>-{}", target()),
+            "cataly-<version>.ts",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(!command_link(&hub).exists());
+    }
+}
+
 /// `cataly update --help` and `rollback --help` follow `[hub] language` when a config is
 /// readable, and are English without one.
 #[test]

@@ -179,20 +179,77 @@ impl Terminal {
         }
     }
 
+    /// Offer only providers this OMP profile actually lists. Never read or copy credentials.
+    fn choose_chat(
+        &self,
+        mut models: Vec<String>,
+        saved: Option<&str>,
+        default: Option<&str>,
+        login: impl FnOnce() -> Result<Vec<String>, Failure>,
+    ) -> Result<String, Failure> {
+        let default = default.filter(|id| models.iter().any(|model| model == id));
+        let mut providers = std::collections::BTreeSet::new();
+        for model in &models {
+            if let Some((provider, _)) = model.split_once('/')
+                && providers.insert(provider)
+            {
+                #[cfg(windows)]
+                out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
+            }
+        }
+        let question = if let Some(saved) = saved {
+            format!("Current chat: {saved}")
+        } else {
+            format!("OMP chat: {}", default.unwrap_or_default())
+        };
+        let cancelled = || Failure::Refused("Chat setup cancelled.".into());
+        let answer = self.ask(&question).ok_or_else(cancelled)?;
+        match answer.as_str() {
+            "keep" => return saved.map(str::to_owned).ok_or_else(cancelled),
+            "default" => return default.map(str::to_owned).ok_or_else(cancelled),
+            "skip" if saved.is_none() => return Ok(String::new()),
+            "manual" => return self.choose_model(&[]),
+            "login" => {
+                models = login()?;
+                models.retain(|id| id.starts_with("openai-codex/"));
+                if models.is_empty() {
+                    return Err(Failure::Refused(
+                        "OMP did not list ChatGPT models after sign-in. Choose Retry to check your account.".into(),
+                    ));
+                }
+            }
+            _ => {
+                let provider = answer
+                    .strip_prefix("provider:")
+                    .filter(|name| providers.contains(name))
+                    .ok_or_else(cancelled)?;
+                models.retain(|id| id.split_once('/').is_some_and(|(p, _)| p == provider));
+            }
+        }
+        self.choose_model(&models)
+    }
+
     fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
-        const PAGE: usize = 10;
+        // A native list scrolls. Only a text terminal needs numbered pages.
+        let page = if out::wizard_active() {
+            models.len().max(1)
+        } else {
+            10
+        };
         let mut start = 0;
         loop {
-            for (i, model) in models.iter().enumerate().skip(start).take(PAGE) {
+            for (i, model) in models.iter().enumerate().skip(start).take(page) {
                 #[cfg(windows)]
                 if self.wizard.is_some() && std::env::var_os("CATALY_SETUP_MODEL_LIST").is_some() {
                     out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
                 }
-                out::line(&format!("{}. {model}", i + 1));
+                if !out::wizard_active() {
+                    out::line(&format!("{}. {model}", i + 1));
+                }
             }
             let prompt = if models.is_empty() {
-                "Enter a chat model (provider/id) or leave blank for panel only:"
-            } else if models.len() <= PAGE {
+                "Enter a chat model (provider/id) or leave blank to skip:"
+            } else if models.len() <= page {
                 "Chat model: number or provider/id. Leave blank for panel only:"
             } else {
                 "Chat model: number or provider/id. N/P: next/previous. Blank: panel only."
@@ -200,16 +257,24 @@ impl Terminal {
             let answer = self
                 .ask(prompt)
                 .ok_or_else(|| Failure::Refused("Model selection cancelled.".into()))?;
-            if models.is_empty() || answer.is_empty() || model_selector(&answer) {
+            if models.is_empty() || answer.is_empty() {
                 return Ok(answer);
             }
-            if answer.eq_ignore_ascii_case("n") && start + PAGE < models.len() {
-                start += PAGE;
+            if model_selector(&answer) {
+                if out::wizard_active() && !models.contains(&answer) {
+                    return Err(Failure::Refused(
+                        "Choose a model from the selected OMP account.".into(),
+                    ));
+                }
+                return Ok(answer);
+            }
+            if answer.eq_ignore_ascii_case("n") && start + page < models.len() {
+                start += page;
             } else if answer.eq_ignore_ascii_case("p") && start > 0 {
-                start -= PAGE;
+                start -= page;
             } else if let Ok(number) = answer.parse::<usize>()
                 && let Some(index) = number.checked_sub(1)
-                && (start..start + PAGE).contains(&index)
+                && (start..start + page).contains(&index)
                 && let Some(model) = models.get(index)
             {
                 return Ok(model.clone());
@@ -857,7 +922,7 @@ fn discord_channels(planned: &Config, d: &Discord) -> Item {
     )
 }
 
-/// The flag or saved model wins. Only the desktop wizard asks when OMP has no default.
+/// CLI setup keeps its unattended defaults. Desktop setup always asks before using an account.
 fn lead(
     planned: &Config,
     mut text: String,
@@ -881,7 +946,7 @@ fn lead(
         } else {
             items.push(Item::new(
                 "omp",
-                "OMP not found. Chat is unavailable.",
+                "OMP setup skipped. This does not turn on chat.",
                 false,
             ));
         }
@@ -891,49 +956,49 @@ fn lead(
         .as_deref()
         .filter(|_| saved.is_none())
         .and_then(|path| block_on(crate::omp::usage::default_model(path)));
-    let catalog = match (wizard, omp.as_deref()) {
-        #[cfg(windows)]
-        (Some(input), Some(path)) => super::windows_onboarding::chat_catalog(
-            input,
-            path,
-            saved.or(offered.as_ref()).map(String::as_str),
-        )?,
-        #[cfg(not(windows))]
-        (Some(_), Some(path)) => block_on(crate::omp::usage::chat_models(path)),
-        _ => Vec::new(),
-    };
+    if let (Some(input), Some(path)) = (wizard, omp.as_deref()) {
+        let models = block_on(crate::omp::usage::chat_models(path));
+        let model = input.choose_chat(
+            models,
+            saved.map(String::as_str),
+            offered.as_deref(),
+            || {
+                #[cfg(windows)]
+                return super::windows_onboarding::login_chat(input, path);
+                #[cfg(not(windows))]
+                Err(Failure::Refused(
+                    "Browser sign-in needs Windows Setup.".into(),
+                ))
+            },
+        )?;
+        if !model.is_empty() && Some(&model) != saved {
+            text = set_value(&text, ("cataly", "model", "--model"), &model)?;
+            items.push(Item::new("Cataly", model, true));
+            return Ok(text);
+        }
+    }
     if let Some(model) = saved {
         items.push(Item::new("Cataly", model.clone(), false));
-        return Ok(text);
-    }
-    match (offered, wizard, omp.as_deref()) {
-        (Some(model), _, _) => {
-            text = file::set_lead_model(&text, &model, file::Thinking::Keep)
-                .map_err(Failure::Refused)?;
-            items.push(Item::new(
-                "Cataly",
-                format!("{model} (OMP's default model)"),
-                true,
-            ));
-        }
-        (None, Some(input), Some(_)) => {
-            let model = input.choose_model(&catalog)?;
-            if model.is_empty() {
-                items.push(Item::new(
-                    "Cataly",
-                    "Panel only. Messages will wait for a chat model.",
-                    false,
-                ));
-            } else {
-                text = set_value(&text, ("cataly", "model", "--model"), &model)?;
-                items.push(Item::new("Cataly", model, true));
-            }
-        }
-        (None, _, _) => items.push(Item::new(
+    } else if wizard.is_some() {
+        items.push(Item::new(
+            "Cataly",
+            "Panel only. Messages will wait for a chat model.",
+            false,
+        ));
+    } else if let Some(model) = offered {
+        text =
+            file::set_lead_model(&text, &model, file::Thinking::Keep).map_err(Failure::Refused)?;
+        items.push(Item::new(
+            "Cataly",
+            format!("{model} (OMP's default model)"),
+            true,
+        ));
+    } else {
+        items.push(Item::new(
             "Cataly",
             "none: OMP names no default model; messages wait until `cataly setup --model provider/id`",
             false,
-        )),
+        ));
     }
     Ok(text)
 }
@@ -1421,10 +1486,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wizard_only_asks_for_a_missing_model_and_validates_the_choice() {
-        let choose = |text: &str, answer: Option<&str>| {
+    fn wizard_requires_an_explicit_chat_choice_and_validates_manual_models() {
+        let choose = |text: &str, answers: &[&str]| {
             let (send, lines) = mpsc::channel();
-            if let Some(answer) = answer {
+            for answer in answers {
                 send.send(answer.to_string()).unwrap();
             }
             drop(send);
@@ -1439,18 +1504,53 @@ mod tests {
         // An executable with no modelRoles output, independent of the developer's profile.
         let exe = crate::omp::resolve("true").unwrap();
         let text = file::set_omp_path("", exe.to_str().unwrap()).unwrap();
-        assert!(matches!(choose(&text, None), Err(Failure::Refused(_))));
+        assert!(matches!(choose(&text, &[]), Err(Failure::Refused(_))));
         assert!(matches!(
-            choose(&text, Some("alias")),
+            choose(&text, &["manual", "alias"]),
             Err(Failure::Usage(_))
         ));
-        assert_eq!(choose(&text, Some("")).ok().as_ref(), Some(&text));
-        let chosen = choose(&text, Some("fake/primary")).ok().unwrap();
+        assert_eq!(choose(&text, &["skip"]).ok().as_ref(), Some(&text));
+        let chosen = choose(&text, &["manual", "fake/primary"]).ok().unwrap();
         assert_eq!(
             config::parse(&chosen).unwrap().lead.unwrap().model,
             "fake/primary"
         );
-        assert_eq!(choose(&chosen, None).ok(), Some(chosen));
+        assert_eq!(choose(&chosen, &["keep"]).ok(), Some(chosen));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wizard_never_silently_uses_a_default_or_another_providers_model() {
+        let choose = |answers: &[&str], default| {
+            let (send, lines) = mpsc::channel();
+            for answer in answers {
+                send.send(answer.to_string()).unwrap();
+            }
+            drop(send);
+            Terminal { lines }.choose_chat(
+                vec!["anthropic/one".into(), "openai-codex/two".into()],
+                None,
+                Some(default),
+                || {
+                    assert_eq!(answers.first(), Some(&"login"));
+                    Ok(vec!["another/one".into(), "openai-codex/new".into()])
+                },
+            )
+        };
+        let id = "anthropic/one";
+        assert!(choose(&[], id).is_err());
+        assert!(choose(&["default"], "stale/missing").is_err());
+        assert_eq!(choose(&["default"], id).ok().as_deref(), Some(id));
+        assert_eq!(choose(&["skip"], id).ok().as_deref(), Some(""));
+        assert_eq!(
+            choose(&["provider:openai-codex", "1"], id).ok().as_deref(),
+            Some("openai-codex/two")
+        );
+        assert!(choose(&["provider:openai"], id).is_err());
+        assert_eq!(
+            choose(&["login", "1"], id).ok().as_deref(),
+            Some("openai-codex/new")
+        );
     }
 
     #[test]

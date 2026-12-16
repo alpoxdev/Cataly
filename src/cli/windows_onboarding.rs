@@ -68,87 +68,160 @@ fn wait_for<T>(
     })
 }
 
+fn approve_omp(input: &setup::Terminal, question: &str) -> Result<bool, Failure> {
+    match input.ask(question).as_deref() {
+        Some("yes") => Ok(true),
+        Some("skip") => Ok(false),
+        _ => Err(Failure::Refused("OMP setup cancelled.".into())),
+    }
+}
+
+fn omp_problem(version: Option<crate::omp::Version>) -> Option<String> {
+    use crate::omp::MINIMUM;
+
+    match version {
+        Some(v) if v >= MINIMUM => None,
+        Some(v) => Some(format!("OMP {v} is below the minimum {MINIMUM}.")),
+        None => Some(format!(
+            "Cannot verify OMP. Chat needs OMP {MINIMUM} or newer."
+        )),
+    }
+}
+
+fn check_omp(input: &setup::Terminal, exe: &Path) -> Result<Option<String>, Failure> {
+    // Never forward an unknown program's stdout to the wizard.
+    out::line("Checking the OMP version…");
+    wait_for(input, async {
+        Ok(omp_problem(crate::omp::probe::version(exe).await.ok()))
+    })
+}
+
+const OMP_DIGEST: &str = "691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3";
+const OMP_SIZE: u64 = 330_727_168;
+
+fn omp_location_free(local: &Path) -> bool {
+    std::fs::symlink_metadata(local).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && local.parent().is_some_and(|dir| {
+            !dir.try_exists().unwrap_or(true) || crate::sys::fs::check_private_dir(dir).is_ok()
+        })
+}
+
 pub(super) fn prepare_omp(
     input: &setup::Terminal,
     setting: &str,
     resolved: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, Failure> {
-    if resolved.is_some() {
-        out::line("Found your existing OMP installation.");
-        return Ok(resolved);
-    }
+    use super::windows_download;
+
     // The running installer and hub do not inherit a recent user PATH change.
-    let exe = local_program(r"omp\omp.exe")?;
-    let installed = exe
-        .try_exists()
-        .map_err(|e| Failure::Refused(e.to_string()))?;
-    if installed && !exe.is_file() {
-        return Err(Failure::Refused(
-            "The OMP installation path is not a file.".into(),
-        ));
-    }
-    if !installed || !(setting.eq_ignore_ascii_case("omp") || Path::new(setting) == exe) {
-        let question = if installed {
-            "Use local OMP? The configured program is missing. Use the existing Windows installation instead?"
-        } else {
-            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for this Windows account (331 MB)?"
-        };
-        match input.ask(question).as_deref() {
-            Some("yes") => {}
-            Some("skip") => return Ok(None),
-            _ => return Err(Failure::Refused("OMP setup cancelled.".into())),
+    let local = local_program(r"omp\omp.exe")?;
+    let managed = local_program(r"CatalyTools\omp-19.6.0\omp.exe")?;
+    let candidate = if let Some(path) = resolved {
+        Some(path)
+    } else if local.is_file() {
+        if !setting.eq_ignore_ascii_case("omp")
+            && Path::new(setting) != local
+            && !approve_omp(
+                input,
+                "Use local OMP? The configured program is missing. Check the existing Windows installation instead?",
+            )?
+        {
+            return Ok(None);
         }
+        Some(local.clone())
+    } else {
+        None
+    };
+
+    let problem = if let Some(path) = &candidate {
+        if path == &managed && !windows_download::matches_pin(path, OMP_DIGEST, OMP_SIZE) {
+            "The Cataly copy of OMP failed verification.".to_owned()
+        } else if let Some(reason) = check_omp(input, path)? {
+            reason
+        } else {
+            return Ok(candidate);
+        }
+    } else {
+        "No usable OMP was found.".to_owned()
+    };
+
+    // Setup may have installed a private copy before the owner cancelled the config change.
+    // Do not run a file discovered here merely because its name looks right.
+    if candidate.as_ref() != Some(&managed)
+        && windows_download::matches_pin(&managed, OMP_DIGEST, OMP_SIZE)
+        && check_omp(input, &managed)?.is_none()
+    {
+        let question =
+            format!("Use local OMP? {problem} Use Cataly’s verified OMP 19.6.0 instead?");
+        return Ok(approve_omp(input, &question)?.then_some(managed));
     }
-    if !installed {
-        out::line("Downloading and verifying OMP for Windows…");
-        wait_for(
+    if candidate.is_none() && omp_location_free(&local) {
+        return install_omp(
             input,
-            super::windows_download::install(
-                "https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe",
-                "691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3",
-                330_727_168,
-                &exe,
-            ),
-        )?;
+            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for this Windows account (331 MB)?",
+            local,
+        );
+    }
+    let destination = if omp_location_free(&managed) {
+        managed
+    } else {
+        // Preserve even a damaged copy. Setup saves the new absolute path on Apply.
+        local_program(&format!(
+            r"CatalyTools\omp-{}\omp.exe",
+            crate::sys::unique_stem()
+        ))?
+    };
+    install_omp(
+        input,
+        &format!(
+            "Repair OMP? {problem} Download and verify OMP 19.6.0 (331 MB) for Cataly without replacing your OMP?"
+        ),
+        destination,
+    )
+}
+
+fn install_omp(
+    input: &setup::Terminal,
+    question: &str,
+    exe: PathBuf,
+) -> Result<Option<PathBuf>, Failure> {
+    if !approve_omp(input, question)? {
+        return Ok(None);
+    }
+    out::line("Downloading and verifying OMP for Windows…");
+    wait_for(
+        input,
+        super::windows_download::install(
+            "https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe",
+            OMP_DIGEST,
+            OMP_SIZE,
+            &exe,
+        ),
+    )?;
+    if let Some(problem) = check_omp(input, &exe)? {
+        return Err(Failure::Refused(format!(
+            "{problem} Choose Retry to repair OMP or continue without chat."
+        )));
     }
     out::line("Using OMP from your Windows application folder.");
     Ok(Some(exe))
 }
 
-pub(super) fn chat_catalog(
-    input: &setup::Terminal,
-    omp: &Path,
-    selected: Option<&str>,
-) -> Result<Vec<String>, Failure> {
-    if selected.is_some_and(|id| !id.starts_with("openai-codex/")) {
-        return Ok(Vec::new());
-    }
-    let models = block_on(crate::omp::usage::chat_models(omp));
-    let has_chatgpt = |models: &[String]| models.iter().any(|id| id.starts_with("openai-codex/"));
-    if has_chatgpt(&models) {
-        out::line("ChatGPT models are already available in OMP.");
-        return Ok(models);
-    }
-    let prompt = if models.is_empty() || selected.is_some() {
-        "Chat sign-in: Sign in to ChatGPT for text chat in OMP? Voice uses a separate Codex login."
-    } else {
-        "Other chat models: Use the models already available in OMP or sign in with ChatGPT."
-    };
-    match input.ask(prompt).as_deref() {
-        Some("skip") => return Ok(models),
-        Some("login") => {}
-        _ => return Err(Failure::Refused("Chat sign-in cancelled.".into())),
-    }
+#[test]
+fn setup_rejects_unreadable_and_old_omp_but_accepts_the_hub_minimum() {
+    use crate::omp::{MINIMUM, Version};
+
+    let old = omp_problem(Some(Version(18, 22, 0))).unwrap();
+    assert!(old.contains("18.22.0") && old.contains(&MINIMUM.to_string()));
+    assert!(omp_problem(None).is_some());
+    assert_eq!(omp_problem(Some(MINIMUM)), None);
+    assert_eq!(omp_problem(Some(Version(19, 7, 0))), None);
+}
+
+pub(super) fn login_chat(input: &setup::Terminal, omp: &Path) -> Result<Vec<String>, Failure> {
     out::line("Finish signing in to ChatGPT for chat in your browser. Keep Setup open.");
     wait_for(input, super::windows_chat::sign_in(omp))?;
-    let models = block_on(crate::omp::usage::chat_models(omp));
-    if !has_chatgpt(&models) {
-        return Err(Failure::Refused(
-            "OMP did not list any ChatGPT models after sign-in. Check your account and choose Retry.".into(),
-        ));
-    }
-    out::line("ChatGPT sign-in confirmed by the OMP model list.");
-    Ok(models)
+    Ok(block_on(crate::omp::usage::chat_models(omp)))
 }
 
 #[cfg(feature = "voice")]
@@ -182,6 +255,11 @@ pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
 fn run(sign_in: bool) -> Result<(), Failure> {
     let paths = Paths::from_env().map_err(|err| Failure::Refused(err.to_string()))?;
     owner_only(&paths)?;
+    crate::omp::extension::check_for_start().map_err(|why| {
+        Failure::Refused(format!(
+            "Could not verify the OMP connection. Choose Install / Update to repair Cataly. {why}"
+        ))
+    })?;
     let words = ["setup".to_string()];
     let Invocation::Run(parsed) = parse(&words).map_err(Failure::Usage)? else {
         return Err(Failure::Usage("Invalid Windows setup request.".into()));
@@ -198,12 +276,12 @@ fn run(sign_in: bool) -> Result<(), Failure> {
             () = input.wait_for_wizard_close() => {
                 Err(Failure::Refused("Discord setup was stopped.".into()))
             }
-            result = finish(&paths, sign_in) => result,
+            result = finish(&paths, sign_in, &input) => result,
         }
     })
 }
 
-async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
+async fn finish(paths: &Paths, sign_in: bool, input: &setup::Terminal) -> Result<(), Failure> {
     let saved = config::file::snapshot(&paths.config_file).map_err(Failure::Refused)?;
     let bytes = saved.bytes.as_deref().ok_or_else(|| {
         Failure::Refused("Cataly's settings were removed during setup. Select Retry.".into())
@@ -243,7 +321,7 @@ async fn finish(paths: &Paths, sign_in: bool) -> Result<(), Failure> {
     }
     out::line("Checking that the status panel was posted in Discord…");
     let panel = check_panel(paths, &cfg).await;
-    frame('N', chat_notice(paths, &cfg))?;
+    check_chat(paths, &cfg, input).await?;
     #[cfg(feature = "voice")]
     check_voice(paths, &cfg).await?;
     match panel {
@@ -316,24 +394,85 @@ async fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
 }
 
 /// The panel is posted by a job, even if no session can take the owner's messages.
-fn chat_notice(paths: &Paths, cfg: &Config) -> &'static str {
+async fn check_chat(paths: &Paths, cfg: &Config, input: &setup::Terminal) -> Result<(), Failure> {
     if crate::omp::resolve(&cfg.omp.path).is_none() {
-        return "Chat unavailable: OMP was not found. Reopen Setup and select Connect Discord to install OMP.";
+        return frame(
+            'N',
+            "Chat unavailable: OMP was not found. Reopen Setup to install OMP.",
+        );
     }
     let Some(lead) = &cfg.lead else {
-        return "Chat unavailable: no model selected. Reopen Setup and select Connect Discord to sign in and choose a model.";
+        return frame(
+            'N',
+            "Chat unavailable: panel only. Reopen Setup to choose a chat account.",
+        );
     };
-    let status = Client::connect(&paths.socket).and_then(|mut client| {
-        client.call(
-            method::STATUS,
-            json!({"area": "chat"}),
-            Duration::from_secs(2),
+    let read = || {
+        Client::connect(&paths.socket).and_then(|mut client| {
+            client.call(
+                method::STATUS,
+                json!({"area": "chat"}),
+                Duration::from_secs(2),
+            )
+        })
+    };
+    out::line("Checking whether chat can receive messages…");
+    let mut status = read();
+    // The Discord panel can appear before the hub finishes its initial OMP probe.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while status
+        .as_ref()
+        .is_ok_and(|v| v["phase"] == "starting" || (lead.autostart && v["phase"] == "not_started"))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        status = read();
+    }
+    if let Ok(view) = &status
+        && matches!(
+            view["phase"].as_str(),
+            Some("stopped" | "held" | "not_started")
         )
-    });
-    session_notice(status.as_ref().ok(), lead.autostart)
+    {
+        if let Some(reason) = view["notice"].as_str().or_else(|| view["reason"].as_str()) {
+            out::line(&crate::sys::secrets::mask(reason));
+        }
+        let waiting = view["waiting"].as_u64().unwrap_or_default();
+        let prompt = format!(
+            "Start chat? {waiting} waiting. Resuming may process queued messages and use your account."
+        );
+        match input.ask(&prompt).as_deref() {
+            Some("start") => {
+                out::line("Starting chat without discarding your previous session…");
+                status = Client::connect(&paths.socket).and_then(|mut client| {
+                    client.call(
+                        method::LEAD_START,
+                        json!({"fresh": false}),
+                        super::lead::LIFECYCLE_TIMEOUT,
+                    )
+                });
+                if let Err(err) = &status {
+                    // An automatic start may have won the race. Check instead of starting twice.
+                    out::line(&crate::sys::secrets::mask(&err.to_string()));
+                    status = read();
+                }
+            }
+            Some("skip") => {
+                return frame(
+                    'N',
+                    "Chat unavailable: left off. Run `cataly chat start` when ready.",
+                );
+            }
+            _ => return Err(Failure::Refused("Chat setup stopped.".into())),
+        }
+    }
+    if let Err(error) = &status {
+        out::line(&crate::sys::secrets::mask(&error.to_string()));
+    }
+    frame('N', session_notice(status.as_ref().ok()))
 }
 
-fn session_notice(status: Option<&serde_json::Value>, autostart: bool) -> &'static str {
+fn session_notice(status: Option<&serde_json::Value>) -> &'static str {
     let phase = status.and_then(|v| v.get("phase")?.as_str());
     let ready = status.and_then(|v| v.get("session")).is_some_and(|s| {
         s.get("input_blocked").and_then(serde_json::Value::as_bool) == Some(false)
@@ -349,11 +488,7 @@ fn session_notice(status: Option<&serde_json::Value>, autostart: bool) -> &'stat
     });
     match (phase, ready) {
         (Some("asleep"), _) | (Some("live"), true) => {
-            "Send messages in the Discord home channel (normally #cataly), not the status panel in #cataly-ops."
-        }
-        (Some("stopped"), _) => "Chat is stopped. Run `cataly chat start` to resume it.",
-        (Some("not_started"), _) if !autostart => {
-            "Chat auto-start is off. Run `cataly chat start` to begin."
+            "Chat ready: send messages in the home channel (normally #cataly), not the status panel in #cataly-ops."
         }
         (Some("starting"), _) => {
             "Chat is starting. Check `cataly chat status` and use the Discord home channel (normally #cataly), not #cataly-ops."
@@ -366,8 +501,12 @@ fn session_notice(status: Option<&serde_json::Value>, autostart: bool) -> &'stat
 
 #[test]
 fn live_chat_notice_requires_an_input_ready_session() {
-    let notice = |session| session_notice(Some(&json!({"phase":"live","session":session})), true);
-    assert!(notice(json!({"status":"idle","input_blocked":false})).starts_with("Send messages"));
+    let notice = |session| session_notice(Some(&json!({"phase":"live","session":session})));
+    assert!(notice(json!({"status":"idle","input_blocked":false})).starts_with("Chat ready:"));
+    for phase in ["starting", "stopped", "held", "not_started"] {
+        assert!(!session_notice(Some(&json!({"phase":phase}))).starts_with("Chat ready:"));
+    }
+    assert!(!session_notice(None).starts_with("Chat ready:"));
     for session in [
         json!({"status":"error","input_blocked":true}),
         json!({"status":"idle","input_blocked":true}),
