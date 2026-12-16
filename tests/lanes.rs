@@ -1062,14 +1062,23 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
     hub.stop();
 }
 
-/// With `[lanes] owner_alerts = false` lane alerts that need no action now (a refused goal, a
+/// Without a configured lead, with `[lanes] owner_alerts = false`, alerts that need no action (a refused goal, a
 /// model check) are recorded for the lead but routed to no destination, while an urgent one
 /// (messages kept out by a budget-blocked goal) still posts to the owner's home room, so it never
 /// waits on a lead that is not running. An event's deliveries are written in the same transaction
 /// as the event, so the counts are final once the events show.
 #[test]
 fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
-    let (mut hub, _) = lane_hub("");
+    check_owner_alerts("", 1);
+}
+
+#[test]
+fn owner_alerts_off_keeps_urgent_alerts_for_a_stopped_lead() {
+    check_owner_alerts("[cataly]\nmodel = \"fake/chat\"\nautostart = false\n", 0);
+}
+
+fn check_owner_alerts(lead: &str, urgent_deliveries: i64) {
+    let (mut hub, _) = lane_hub(lead);
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace("[lanes]\n", "[lanes]\nowner_alerts = false\n"));
     let _owner = owner_room(&hub);
@@ -1108,8 +1117,8 @@ fn owner_alerts_off_keeps_only_urgent_lane_alerts_in_the_home_room() {
     assert_eq!(routed("작업은 계속합니다"), 0, "a model check was routed");
     assert_eq!(
         routed("아직 받지 못하고"),
-        1,
-        "an urgent alert missed the home room"
+        urgent_deliveries,
+        "wrong home room delivery count for an urgent alert"
     );
     hub.stop();
 }

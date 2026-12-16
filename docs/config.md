@@ -986,7 +986,7 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `model` | string | OMP's default | `provider/id` | Model of new work sessions. |
 | `cwd` | string | none | absolute path | Default working folder of new work sessions. |
 | `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
-| `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false`, only urgent alerts reach you, and the others go to Cataly. Alerts are worded in your `[hub] language`. |
+| `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false`, alerts go to Cataly instead, even urgent ones. If no `[cataly]` section is configured, urgent alerts still reach you. Alerts use your `[hub] language`. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
 Cataly opens a session with the `cataly` tool's `work.open` op. The session starts from your own
