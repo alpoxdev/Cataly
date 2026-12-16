@@ -85,6 +85,38 @@ fn reply_destination_matches_the_rule_table_for_four_entries() {
     }
 }
 
+/// A forward model of one batch: a tool instruction removes earlier occurrences of its
+/// request, not a later hand-off of the same tag. Quotes and recaps do neither.
+#[test]
+fn last_batch_request_matches_forward_settlement() {
+    let a = "[d a]";
+    let b = "[d b]";
+    let lines = [
+        (format!("{a}{REQUEST_FROM_OWNER}, room r"), Some(a), None),
+        (format!("{b}{REQUEST_FROM_OWNER}, room r"), Some(b), None),
+        (tool_request("d", "a"), None, Some(a)),
+        (format!("{}  ", tool_request("d", "b")), None, Some(b)),
+        (format!("> {}", tool_request("d", "a")), None, None),
+        (format!("> {a}{REQUEST_FROM_OWNER}"), None, None),
+        (format!("{b} was answered earlier"), None, None),
+    ];
+    for mut code in 0..lines.len().pow(4) {
+        let mut pending = Vec::new();
+        let mut batch = String::new();
+        for ending in ["\n", "\r\n", "\n", ""] {
+            let (line, add, remove) = &lines[code % lines.len()];
+            code /= lines.len();
+            batch.push_str(line);
+            batch.push_str(ending);
+            pending.extend(*add);
+            if let Some(tag) = remove {
+                pending.retain(|t| t != tag);
+            }
+        }
+        assert_eq!(last_answered_tag(&batch, "[d "), pending.pop(), "{batch:?}");
+    }
+}
+
 /// A number sequence that is the same on every run.
 struct Dice(u64);
 

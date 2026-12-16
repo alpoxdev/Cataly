@@ -1979,25 +1979,26 @@ fn latest_reply_request<'a>(
                 && !final_message(e)
         })
         .filter(|e| e.user)
-        .find_map(|e| answered_tags(&e.text, prefix).last())
+        .find_map(|e| last_answered_tag(&e.text, prefix))
 }
 
-/// Final-reply tags on an envelope line, excluding quoted text, recaps and tool answers.
-fn answered_tags<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> {
-    let mut at = 0;
-    text.split_inclusive('\n').filter_map(move |line| {
-        let start = at;
-        at += line.len();
-        let tag = line
-            .starts_with(prefix)
-            .then(|| line.find(']').and_then(|end| line.get(..=end)))
-            .flatten()
-            .filter(|tag| {
-                line.get(tag.len()..)
-                    .is_some_and(|r| r.starts_with(REQUEST_FROM_OWNER))
-            })?;
-        let rest = text.get(start + tag.len()..).unwrap_or_default();
-        (!tool_line(tag).is_some_and(|tool| handed_for_tool(rest, &tool))).then_some(tag)
+/// Read a batch backwards. Only tool instructions *after* a hand-off exclude it, so the
+/// first eligible tag wins without searching the rest of the batch for every candidate.
+fn last_answered_tag<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut tools = HashSet::new();
+    text.lines().rev().find_map(|line| {
+        if line.starts_with("[answer] ") {
+            tools.insert(line.trim_end());
+        }
+        if !line.starts_with(prefix) {
+            return None;
+        }
+        let tag = line.get(..=line.find(']')?)?;
+        if !line.get(tag.len()..)?.starts_with(REQUEST_FROM_OWNER) {
+            return None;
+        }
+        (tools.is_empty() || !tool_line(tag).is_some_and(|tool| tools.contains(tool.as_str())))
+            .then_some(tag)
     })
 }
 
