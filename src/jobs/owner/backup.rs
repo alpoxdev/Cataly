@@ -349,11 +349,11 @@ async fn run(t: &Tick<'_>, b: &Backup, git: &Git<'_, '_>) -> Result<Found, Strin
         let bytes = std::fs::read(&full).map_err(|e| format!("reading {path}: {}", e.kind()))?;
         if let Some(rule) = secrets::find_rule(&bytes) {
             hits.push((path.clone(), rule.to_string()));
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(re) = b.patterns.iter().find(|re| re.is_match(&text)) {
-            hits.push((path.clone(), format!("owner pattern {}", re.as_str())));
+        } else if !b.patterns.is_empty() {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(re) = b.patterns.iter().find(|re| re.is_match(&text)) {
+                hits.push((path.clone(), format!("owner pattern {}", re.as_str())));
+            }
         }
     }
     if !hits.is_empty() {
