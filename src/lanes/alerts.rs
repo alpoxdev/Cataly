@@ -322,11 +322,8 @@ mod tests {
             Box::pin(std::future::ready(Err((false, "not here".into()))))
         }
 
-        fn category<'a>(
-            &'a self,
-            _: &'a str,
-        ) -> BoxFut<'a, Option<crate::relay::discord::Snowflake>> {
-            Box::pin(std::future::ready(None))
+        fn category<'a>(&'a self, _: &'a str) -> BoxFut<'a, crate::lanes::Category> {
+            Box::pin(std::future::ready(crate::lanes::Category::Known(None)))
         }
     }
 
